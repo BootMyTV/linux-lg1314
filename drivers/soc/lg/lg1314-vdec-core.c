@@ -1134,7 +1134,7 @@ out:
 static void vdec_setup_bootparams(struct lg1314_vdec *v)
 {
 	u8 bp[VDEC_BOOTPARAM_MAX];
-	char cmdline[160];
+	char cmdline[256];
 	unsigned int clen, a = 0;
 
 	/* The firmware's own DPB pool is disabled (dpb_pool_size=0, it asks us

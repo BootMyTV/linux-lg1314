@@ -329,7 +329,7 @@ static int input_program(struct lg1314_drm *lg, unsigned int connector,
 
 	/* the block's registers again (the set-up resets some), both windows */
 	lg1314_hdr_reassert(lg);
-	lg1314_pe_tnr_off(lg);
+	lg1314_pe_nr_off(lg);
 	mod_delayed_work(system_wq, &lg->input.tnr_work, msecs_to_jiffies(INPUT_TNR_MS));
 
 	lg->input.panel_hz = input_panel_hz(mhz);
@@ -372,7 +372,8 @@ static void input_apply(struct lg1314_drm *lg)
 
 /*
  * The firmware switches TNR back on after a CVI set-up, at a time of its own;
- * while an input shows, keep it off (as each commit does for the video plane).
+ * while an input shows, keep noise reduction off (as each commit does for the
+ * video plane).
  */
 static void input_tnr_work(struct work_struct *work)
 {
@@ -381,7 +382,7 @@ static void input_tnr_work(struct work_struct *work)
 
 	if (!READ_ONCE(lg->input.active))
 		return;
-	lg1314_pe_tnr_off(lg);
+	lg1314_pe_nr_off(lg);
 	schedule_delayed_work(&lg->input.tnr_work, msecs_to_jiffies(INPUT_TNR_MS));
 }
 

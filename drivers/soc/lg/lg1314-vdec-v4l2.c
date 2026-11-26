@@ -1318,18 +1318,22 @@ static void dec_set_cap_fmt(struct dec_ctx *ctx, u32 width, u32 height)
 		/*
 		 * HEVC: only the decoder's own (compressed) layout, which the
 		 * display engine reads; P and B pictures don't decode into
-		 * raster. Measured: a table of 64 KiB per 2048x512, then 16 KiB
-		 * per 64x128 (8 and 10 bits alike), then 256 bytes per 64x64.
+		 * raster. The size is the firmware's, as stock computes it
+		 * (vdec_cnm.ko HEVCPalloc(), map modes 0/1, 8 and 10 bits
+		 * alike): a table of 32 KiB per 512 lines times 2 (up to 2048
+		 * wide), 4 (up to 4096) or 8; 32 KiB per 128x128 of picture;
+		 * 256 bytes of motion data per 64x64.
 		 */
 		u32 w64 = DIV_ROUND_UP(width, 64);
+		u32 tbl = width > 4096 ? 8 : width > 2048 ? 4 : 2;
 
 		width = ALIGN(width, 8);
 		height = ALIGN(height, 8);
 		f->pixelformat = LG1314_V4L2_PIX_FMT_NV12_8X4;
 		f->plane_fmt[0].bytesperline = w64 * 64;
 		f->plane_fmt[0].sizeimage = ALIGN(
-			DIV_ROUND_UP(width, 2048) * DIV_ROUND_UP(height, 512) * SZ_64K +
-			w64 * DIV_ROUND_UP(height, 128) * SZ_16K +
+			DIV_ROUND_UP(height, 512) * SZ_32K * tbl +
+			DIV_ROUND_UP(width, 128) * DIV_ROUND_UP(height, 128) * SZ_32K +
 			w64 * DIV_ROUND_UP(height, 64) * 256, SZ_4K);
 	} else {
 		width = ALIGN(width, 16);
@@ -1490,6 +1494,13 @@ static u64 dec_picture_timestamp(struct dec_ctx *ctx, const struct fw_decoded *d
 static void dec_fail(struct dec_ctx *ctx, const char *why)
 {
 	dev_warn_ratelimited(ctx->dec->dev, "decoder stopped: %s\n", why);
+	/*
+	 * Both queues: v4l2_m2m_poll() reports EPOLLERR only when OUTPUT is
+	 * unusable too, and the input queued behind the stopped decoder never
+	 * completes, so with CAPTURE alone in error a client polling for a free
+	 * OUTPUT buffer (FFmpeg) sleeps for ever, and can't be closed.
+	 */
+	vb2_queue_error(v4l2_m2m_get_src_vq(ctx->fh.m2m_ctx));
 	vb2_queue_error(v4l2_m2m_get_dst_vq(ctx->fh.m2m_ctx));
 }
 

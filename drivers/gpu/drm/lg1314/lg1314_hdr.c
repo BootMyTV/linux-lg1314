@@ -1315,25 +1315,41 @@ void lg1314_hdr_fini(struct lg1314_drm *lg)
 }
 
 /*
- * Temporal noise reduction: the firmware switches it on with each video
- * session, untuned (no motion or scene-change handling): moving objects
+ * Noise reduction, kept off (the vendor's Cinema / Filmmaker modes; it's for
+ * noisy sources anyway). Temporal NR: the firmware switches it on with each
+ * video session, untuned (no motion or scene-change handling): moving objects
  * trail and cuts fade over several frames. The vendor's PE task rewrites the
- * enable from the user setting all the time; we keep it off (it's for noisy
- * sources anyway).
+ * enables from the user settings all the time. Spatial NR (the DNR block:
+ * block noise, mosquito noise, de-contour, the chroma pre-blur): off in the
+ * firmware's defaults so far (cfw/picture_quality.md, audit), kept so. Only
+ * enables that are set get written.
  */
-#define PE_ND0_TNR_CTRL_00	0xc9003140	/* reg_tnr_en [0] */
-#define PE_ND1_TNR_CTRL_00	0xc9004140
+static const struct {
+	u32 reg;
+	u32 en;
+} pe_nr[] = {
+	{ 0xc9003140, BIT(0) },		/* ND0 tnr_ctrl_00: reg_tnr_en */
+	{ 0xc9004140, BIT(0) },		/* ND1 tnr_ctrl_00: reg_tnr_en */
+	{ 0xc9003594, BIT(0) | BIT(1) | BIT(5) | BIT(10) },
+	/* dnr_max_ctrl: reg_dnr_max_enable, reg_ifc_max_enable, reg_decon_en, reg_tnr_decon_en */
+	{ 0xc90035a0, BIT(0) | BIT(3) },	/* mnr_ctrl_0: reg_mnr_enable, reg_mnr_chroma_en */
+	{ 0xc90035bc, BIT(0) },		/* dc_bnr_ctrl_0: reg_dc_bnr_enable */
+	{ 0xc9003600, BIT(8) },		/* ac_bnr_ctrl_8: reg_ac_bnr_enable */
+	{ 0xc900366c, BIT(0) },		/* sc_bnr_ctrl_0: reg_sc_bnr_en */
+	{ 0xc9003688, BIT(0) | BIT(1) },	/* c_pre_blur_ctrl_0: pre_121_blur_en, pre_median_en */
+	{ 0xc90037dc, BIT(31) },	/* reg_decon_ctrl_17: reg_decon_1st_en */
+	{ 0xc9003860, BIT(31) },	/* reg_decon_ctrl_50: reg_decon_2nd_en */
+};
 
-void lg1314_pe_tnr_off(struct lg1314_drm *lg)
+void lg1314_pe_nr_off(struct lg1314_drm *lg)
 {
-	static const u32 tnr[] = { PE_ND0_TNR_CTRL_00, PE_ND1_TNR_CTRL_00 };
 	int i;
 
-	for (i = 0; i < ARRAY_SIZE(tnr); i++) {
-		u32 v = lg1314_rd(lg, tnr[i]);
+	for (i = 0; i < ARRAY_SIZE(pe_nr); i++) {
+		u32 v = lg1314_rd(lg, pe_nr[i].reg);
 
-		if (v & BIT(0))
-			lg1314_wr(lg, tnr[i], v & ~BIT(0));
+		if (v & pe_nr[i].en)
+			lg1314_wr(lg, pe_nr[i].reg, v & ~pe_nr[i].en);
 	}
 }
 
@@ -1344,7 +1360,7 @@ void lg1314_hdr_commit(struct lg1314_drm *lg, struct drm_atomic_state *state)
 	struct drm_property_blob *blob;
 	const struct hdr_output_metadata *md = NULL;
 
-	lg1314_pe_tnr_off(lg);
+	lg1314_pe_nr_off(lg);
 	if (!cs || !lg->hdr.fw)
 		return;
 	blob = cs->hdr_output_metadata;

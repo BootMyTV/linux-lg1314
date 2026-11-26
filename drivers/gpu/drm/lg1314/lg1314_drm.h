@@ -461,7 +461,7 @@ struct lg1314_drm {
 		struct drm_property	*prop;	/* CRTC "VIDEO_INPUT" */
 		struct notifier_block	nb;
 		struct work_struct	work;
-		struct delayed_work	tnr_work;	/* TNR kept off while shown */
+		struct delayed_work	tnr_work;	/* NR kept off while shown */
 		struct mutex		lock;
 		unsigned int		active;	/* connector selected, 0 none */
 		bool			shown;	/* window set up for sig */
@@ -553,7 +553,7 @@ void lg1314_hdr_reassert(struct lg1314_drm *lg);
 void lg1314_hdr_set_input(struct lg1314_drm *lg, const struct hdr_metadata_infoframe *md,
 			  bool bt2020);
 void lg1314_hdr_release_input(struct lg1314_drm *lg);
-void lg1314_pe_tnr_off(struct lg1314_drm *lg);
+void lg1314_pe_nr_off(struct lg1314_drm *lg);
 int  lg1314_dovi_init(struct lg1314_drm *lg, int irq);
 int  lg1314_dovi_start(struct lg1314_drm *lg, unsigned int profile);
 void lg1314_dovi_stop(struct lg1314_drm *lg);
