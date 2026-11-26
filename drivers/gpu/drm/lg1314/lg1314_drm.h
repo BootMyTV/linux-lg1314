@@ -72,6 +72,7 @@ struct lg1314_mmio {
 #define OSD_BANK_PHYS			0xc9010100
 #define OSD_TOP_PHYS			0xc9010000
 #define OSD0_CTRL_BASE			0x200		/* osdx_ctrl[0] */
+#define CSR_CTRL_BASE			0x400		/* osdx_ctrl[4]: the cursor layer */
 #define OSD_CTRL_MAIN			0x00		/* osd_en = BIT(0), ready = BIT(29) */
 #define OSD_CTRL_SCALER			0x10
 #define OSD_SCALER_BUF_MODE_EN_N	BIT(6)		/* reg_osd_buf_mode_en_n */
@@ -195,8 +196,7 @@ struct lg1314_mmio {
  * Blend-OSD luma/chroma adjust (osd0_vsp_bosd_ctrl_0/1), in the YC section
  * between the OSD's fixed rgb2yc and yc2rgb CSCs, before the mixer: video is
  * untouched. Same layout as the video PE's vspyc block (unity: contrast 0x200,
- * saturation 0x80, offset 0x200; center 0x10, the 16-235 black). Neither GPL
- * nor stock programs it.
+ * saturation 0x80, offset 0x200; center 0x10, the 16-235 black).
  */
 #define OSD_VSP_BOSD_CTRL_0		0x260	/* OSD bank */
 #define OSD_VSP_EN			BIT(0)
@@ -247,7 +247,7 @@ struct lg1314_mmio {
 #define LG1314_FB_H			1080
 #define LG1314_FB_MIN_W			1280
 #define LG1314_FB_MIN_H			720
-/* Smallest video-plane picture (and so the device's framebuffer minimum). */
+/* Smallest video-plane picture. */
 #define LG1314_VIDEO_MIN_W		64
 #define LG1314_VIDEO_MIN_H		64
 
@@ -322,6 +322,7 @@ struct lg1314_drm {
 
 	struct drm_crtc			crtc;
 	struct drm_plane		primary;	/* the OSD */
+	struct drm_plane		cursor;		/* its cursor layer */
 	struct drm_encoder		encoder;
 	struct drm_connector		connector;
 
@@ -522,6 +523,12 @@ void lg1314_osd_vsync_irq(struct lg1314_drm *lg, bool on);
 bool lg1314_osd_vsync_ack(struct lg1314_drm *lg);
 void lg1314_osd_sharpen_update(struct lg1314_drm *lg);
 void lg1314_osd_detach(struct lg1314_drm *lg);
+
+/* lg1314_cursor.c */
+int lg1314_cursor_init(struct lg1314_drm *lg);
+void lg1314_cursor_hw_init(struct lg1314_drm *lg);
+void lg1314_cursor_show(struct lg1314_drm *lg, struct drm_plane_state *ps);
+void lg1314_cursor_hide(struct lg1314_drm *lg);
 
 /* Output gamma LUT (DPE DPG): 3 × 1024 entries, 15 bit. */
 int lg1314_dpg_init(struct lg1314_drm *lg);

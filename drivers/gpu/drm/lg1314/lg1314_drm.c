@@ -338,6 +338,7 @@ static void lg1314_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	lg1314_crtc_set_refresh(lg, &crtc->state->adjusted_mode);
 	lg1314_osd_init(lg);
+	lg1314_cursor_hw_init(lg);
 
 	ret = lg1314_ovi_enable(lg);
 	if (ret)
@@ -371,6 +372,9 @@ static void lg1314_crtc_atomic_enable(struct drm_crtc *crtc,
 		goto err_ovi;
 
 	lg->enabled = true;
+	/* the planes were updated before the CRTC came up */
+	if (lg->cursor.state)
+		lg1314_cursor_show(lg, lg->cursor.state);
 	drm_crtc_vblank_on(crtc);
 	return;
 
@@ -390,6 +394,7 @@ static void lg1314_crtc_atomic_disable(struct drm_crtc *crtc,
 	lg1314_input_set(lg, 0);
 
 	if (lg->enabled) {
+		lg1314_cursor_hide(lg);
 		lg->enabled = false;
 		lg1314_osd_enable(lg, false);
 		lg1314_ovi_disable(lg);
@@ -687,9 +692,10 @@ static int lg1314_init_mode_config(struct lg1314_drm *lg)
 	if (ret)
 		return ret;
 
-	drm->mode_config.min_width = LG1314_VIDEO_MIN_W;
+	/* each plane checks its own minimum (the cursor's images are small) */
+	drm->mode_config.min_width = 1;
 	drm->mode_config.max_width = LG1314_PANEL_W;
-	drm->mode_config.min_height = LG1314_VIDEO_MIN_H;
+	drm->mode_config.min_height = 1;
 	drm->mode_config.max_height = LG1314_PANEL_H;
 	drm->mode_config.funcs = &lg1314_mode_config_funcs;
 
@@ -712,7 +718,11 @@ static int lg1314_init_mode_config(struct lg1314_drm *lg)
 	if (ret)
 		return ret;
 
-	ret = drm_crtc_init_with_planes(drm, &lg->crtc, &lg->primary, NULL,
+	ret = lg1314_cursor_init(lg);
+	if (ret)
+		return ret;
+
+	ret = drm_crtc_init_with_planes(drm, &lg->crtc, &lg->primary, &lg->cursor,
 					&lg1314_crtc_funcs, NULL);
 	if (ret)
 		return ret;

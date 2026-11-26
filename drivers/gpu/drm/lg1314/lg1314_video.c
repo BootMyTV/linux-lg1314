@@ -430,6 +430,8 @@ static int video_atomic_check(struct drm_plane *plane,
 
 	if (!fb || !ps->crtc)
 		return 0;
+	if (fb->width < LG1314_VIDEO_MIN_W || fb->height < LG1314_VIDEO_MIN_H)
+		return -EINVAL;
 
 	cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
 	/* window 0 shows an HDMI input */
