@@ -503,7 +503,11 @@ static int h264_skip_hrd(struct h264_bits *b)
 }
 
 /* max_dec_frame_buffering from the VUI, if it has one. */
-static int h264_vui_dpb_frames(struct h264_bits *b, u32 *frames)
+/*
+ * The VUI's bitstream restriction: max_num_reorder_frames and
+ * max_dec_frame_buffering; -ENOENT without one.
+ */
+static int h264_vui_dpb_frames(struct h264_bits *b, u32 *reorder, u32 *frames)
 {
 	u32 v, nal, vcl;
 
@@ -532,9 +536,27 @@ static int h264_vui_dpb_frames(struct h264_bits *b, u32 *frames)
 	if (!v)
 		return -ENOENT;
 	if (h264_bits(b, 1, &v) || h264_ue(b, &v) || h264_ue(b, &v) ||
-	    h264_ue(b, &v) || h264_ue(b, &v) || h264_ue(b, &v) ||
+	    h264_ue(b, &v) || h264_ue(b, &v) || h264_ue(b, reorder) ||
 	    h264_ue(b, frames))
 		return -EINVAL;
+	return 0;
+}
+
+/* Table A-1 MaxDpbMbs by level_idc, 0 if unknown. */
+static u32 h264_max_dpb_mbs(u32 level)
+{
+	static const struct { u8 level; u32 mbs; } t[] = {
+		{ 9, 396 }, { 10, 396 }, { 11, 900 }, { 12, 2376 }, { 13, 2376 },
+		{ 20, 2376 }, { 21, 4752 }, { 22, 8100 }, { 30, 8100 },
+		{ 31, 18000 }, { 32, 20480 }, { 40, 32768 }, { 41, 32768 },
+		{ 42, 34816 }, { 50, 110400 }, { 51, 184320 }, { 52, 184320 },
+		{ 60, 696320 }, { 61, 696320 }, { 62, 696320 },
+	};
+	unsigned int i;
+
+	for (i = 0; i < ARRAY_SIZE(t); i++)
+		if (t[i].level == level)
+			return t[i].mbs;
 	return 0;
 }
 
@@ -543,11 +565,13 @@ static int h264_parse_sps(const u8 *rbsp, size_t len, struct h264_geometry *g)
 {
 	struct h264_bits b = { .buf = rbsp, .len = len };
 	u32 profile, v, chroma = 1, poc_type, w_mbs, h_units, frame_mbs_only;
-	u32 crop[4] = { 0 }, cx, cy, refs, frames;
+	u32 crop[4] = { 0 }, cx, cy, refs, frames, reorder, level, mbs, dpb;
 	unsigned int i, n;
 	s32 sv;
+	int ret;
 
-	if (h264_bits(&b, 8, &profile) || h264_bits(&b, 16, &v) || h264_ue(&b, &v))
+	if (h264_bits(&b, 8, &profile) || h264_bits(&b, 8, &v) ||
+	    h264_bits(&b, 8, &level) || h264_ue(&b, &v))
 		return -EINVAL;
 	switch (profile) {
 	case 100: case 110: case 122: case 244: case 44: case 83: case 86:
@@ -595,9 +619,29 @@ static int h264_parse_sps(const u8 *rbsp, size_t len, struct h264_geometry *g)
 		for (i = 0; i < 4; i++)
 			if (h264_ue(&b, &crop[i]))
 				return -EINVAL;
-	g->dpb_frames = min(refs, 16u);
-	if (!h264_bits(&b, 1, &v) && v && !h264_vui_dpb_frames(&b, &frames))
-		g->dpb_frames = min(max(frames, refs), 16u);
+	/*
+	 * The DPB size, as the firmware's decoder computes it (stock
+	 * vdec_cnm.ko h264bsdDecodeSeqParamSet()): the level's MaxDpbMbs in
+	 * pictures (up to 16; max_num_ref_frames if that's less or the level
+	 * unknown), then from a VUI: its max_dec_frame_buffering (at least
+	 * max_num_ref_frames, at most the level's), or, without a bitstream
+	 * restriction, max_num_ref_frames + 2 if the level allows more than 6.
+	 * The firmware allocates this + 6 pictures.
+	 */
+	mbs = w_mbs + 1;
+	mbs *= (h_units + 1) * (frame_mbs_only ? 1 : 2);
+	dpb = min(h264_max_dpb_mbs(level) / mbs, 16u);
+	if (dpb < refs)
+		dpb = refs;
+	if (!h264_bits(&b, 1, &v) && v) {
+		ret = h264_vui_dpb_frames(&b, &reorder, &frames);
+		if (!ret)
+			dpb = min(max(frames, refs), dpb);
+		else if (dpb > 6)	/* (also its defaults for a bad VUI) */
+			dpb = refs + 2;
+		dpb = max(dpb, refs);
+	}
+	g->dpb_frames = clamp(dpb, 1u, 16u);
 
 	g->width = (w_mbs + 1) * 16;
 	g->height = (h_units + 1) * 16 * (2 - frame_mbs_only);
@@ -1336,9 +1380,11 @@ static void dec_set_cap_fmt(struct dec_ctx *ctx, u32 width, u32 height)
 			DIV_ROUND_UP(width, 128) * DIV_ROUND_UP(height, 128) * SZ_32K +
 			w64 * DIV_ROUND_UP(height, 64) * 256, SZ_4K);
 	} else {
+		/* stock (h264bsdInitDpb()): NV12 + 64 bytes of direct motion
+		 * vectors per macroblock + 32 */
 		width = ALIGN(width, 16);
 		height = ALIGN(height, 16);
-		extra = (width / 16) * (height / 16) * 64;
+		extra = (width / 16) * (height / 16) * 64 + 32;
 		if (f->pixelformat != LG1314_V4L2_PIX_FMT_NV12_8X4)
 			f->pixelformat = V4L2_PIX_FMT_NV12;
 		f->plane_fmt[0].bytesperline = width;
