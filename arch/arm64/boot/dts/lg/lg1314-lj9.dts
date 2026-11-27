@@ -21,8 +21,8 @@
 	chosen {
 		stdout-path = "serial0:115200n8";
 		/* Reserved, fixed-size slots the boot firmware patches in place (no libfdt).
-		 * bootargs: 256 bytes (255 chars + NUL). initrd addrs: 8 bytes each. */
-		bootargs = "                                                                                                                                                                                                                                                               ";
+		 * bootargs: 1024 bytes (1023 chars + NUL). initrd addrs: 8 bytes each. */
+		bootargs = "                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                               ";
 		linux,initrd-start = <0x0 0x0>;
 		linux,initrd-end = <0x0 0x0>;
 
