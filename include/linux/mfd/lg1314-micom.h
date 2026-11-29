@@ -10,6 +10,12 @@
 struct device;
 struct i2c_client;
 
+/*
+ * Cancel the forced SoC power-off the MICOM arms on a power-key press (it cuts
+ * power ~8 s later otherwise, whatever the host is doing).
+ */
+#define LG1314_MICOM_CMD_CANCEL_POWEROFF	0x52
+
 struct lg1314_micom {
 	struct device *dev;
 	struct i2c_client *client;

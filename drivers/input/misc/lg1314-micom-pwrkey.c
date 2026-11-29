@@ -14,6 +14,11 @@
  * their own driver. Every other event is drained and dropped. The power key
  * has been seen arriving as a lone release event, so either type counts, and
  * a press followed by its release is reported once.
+ *
+ * On a power key press the MICOM also arms a timer (~8 s) after which it cuts
+ * power to the SoC regardless of what the host is doing. Command 0x52 cancels
+ * it; it is sent before KEY_POWER is reported, so that userspace decides
+ * whether and when to power off.
  */
 
 #include <linux/input.h>
@@ -41,6 +46,13 @@ struct micom_pwrkey {
 
 static void micom_pwrkey_report(struct input_dev *input)
 {
+	struct micom_pwrkey *pk = input_get_drvdata(input);
+	static const u8 cancel = LG1314_MICOM_CMD_CANCEL_POWEROFF;
+
+	if (lg1314_micom_cmd(pk->micom, &cancel, 1))
+		dev_warn(input->dev.parent,
+			 "failed to cancel MICOM forced power-off\n");
+
 	input_report_key(input, KEY_POWER, 1);
 	input_sync(input);
 	input_report_key(input, KEY_POWER, 0);

@@ -14,6 +14,9 @@
  * powered down on shutdown/reboot and power-cycled at probe (the latter also
  * covering resets that skip shutdown, e.g. a watchdog after a hang).
  *
+ * A forced power-off the MICOM may have armed before the kernel came up (a
+ * power-key press during boot) is cancelled at probe.
+ *
  * Commands are plain I2C writes (no register address); queries write an opcode
  * and read the reply. Every transfer is retried, as the vendor stack does.
  */
@@ -114,6 +117,7 @@ static const struct mfd_cell lg1314_micom_cells[] = {
 
 static int lg1314_micom_probe(struct i2c_client *client)
 {
+	static const u8 cancel_poweroff = LG1314_MICOM_CMD_CANCEL_POWEROFF;
 	struct device *dev = &client->dev;
 	struct lg1314_micom_priv *priv;
 	int ret;
@@ -125,6 +129,11 @@ static int lg1314_micom_probe(struct i2c_client *client)
 	priv->micom.client = client;
 	INIT_WORK(&priv->combo_work, micom_combo_cycle_work);
 	i2c_set_clientdata(client, &priv->micom);
+
+	ret = lg1314_micom_cmd(&priv->micom, &cancel_poweroff, 1);
+	if (ret)
+		dev_warn(dev, "failed to cancel pending forced power-off: %d\n",
+			 ret);
 
 	/*
 	 * Children (the RTC) first and synchronously, so the RTC exists by the
