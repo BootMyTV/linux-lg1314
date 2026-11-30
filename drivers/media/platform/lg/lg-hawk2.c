@@ -75,12 +75,14 @@ MODULE_PARM_DESC(edid_index, "HAWK2 UHD EDID list entry (0..14)");
 struct lg_hawk2 {
 	struct i2c_client *client;
 	struct gpio_desc *reset;
+	struct gpio_desc *standby;
 	struct gpio_desc *cmd_ready;
 	struct mutex lock;		/* command sequence */
 	struct delayed_work work;
 	u32 user_port[HAWK2_PORTS];	/* connector number (HDMI n) of each port */
 	bool booted;
 	unsigned int boot_polls;
+	bool suspended;			/* the poll stays off */
 	bool pwr5v[HAWK2_PORTS];
 	int source;			/* -1: none selected yet */
 	int prev_source;		/* stock sends the previous port along */
@@ -274,6 +276,8 @@ static void hawk2_work(struct work_struct *work)
 	u32 val;
 	int p;
 
+	if (READ_ONCE(hw->suspended))
+		return;
 	if (!hw->booted) {
 		if (!hawk2_get_u32(hw, HAWK2_GET_SW_STATUS, &val) && val == HAWK2_BOOT_MAGIC) {
 			hw->booted = true;
@@ -479,7 +483,6 @@ EXPORT_SYMBOL_GPL(lg_hawk2_select);
 static int hawk2_probe(struct i2c_client *client)
 {
 	struct device *dev = &client->dev;
-	struct gpio_desc *pm;
 	struct lg_hawk2 *hw;
 	int ret;
 
@@ -502,9 +505,9 @@ static int hawk2_probe(struct i2c_client *client)
 	hw->reset = devm_gpiod_get(dev, "reset", GPIOD_OUT_LOW);
 	if (IS_ERR(hw->reset))
 		return dev_err_probe(dev, PTR_ERR(hw->reset), "reset gpio\n");
-	pm = devm_gpiod_get_optional(dev, "standby", GPIOD_OUT_LOW);
-	if (IS_ERR(pm))
-		return dev_err_probe(dev, PTR_ERR(pm), "standby gpio\n");
+	hw->standby = devm_gpiod_get_optional(dev, "standby", GPIOD_OUT_LOW);
+	if (IS_ERR(hw->standby))
+		return dev_err_probe(dev, PTR_ERR(hw->standby), "standby gpio\n");
 	hw->cmd_ready = devm_gpiod_get(dev, "cmd-ready", GPIOD_IN);
 	if (IS_ERR(hw->cmd_ready))
 		return dev_err_probe(dev, PTR_ERR(hw->cmd_ready), "cmd-ready gpio\n");
@@ -533,6 +536,31 @@ static void hawk2_remove(struct i2c_client *client)
 	cancel_delayed_work_sync(&hw->work);
 }
 
+/* Released from standby, the switch boots afresh. */
+static int hawk2_suspend(struct device *dev)
+{
+	struct lg_hawk2 *hw = dev_get_drvdata(dev);
+
+	WRITE_ONCE(hw->suspended, true);
+	cancel_delayed_work_sync(&hw->work);
+	gpiod_set_value_cansleep(hw->standby, 1);
+	return 0;
+}
+
+static int hawk2_resume(struct device *dev)
+{
+	struct lg_hawk2 *hw = dev_get_drvdata(dev);
+
+	gpiod_set_value_cansleep(hw->standby, 0);
+	hw->booted = false;
+	hw->boot_polls = 0;
+	WRITE_ONCE(hw->suspended, false);
+	schedule_delayed_work(&hw->work, 0);
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(hawk2_pm_ops, hawk2_suspend, hawk2_resume);
+
 static const struct of_device_id hawk2_of_match[] = {
 	{ .compatible = "lge,hawk2" },
 	{ }
@@ -545,6 +573,7 @@ static struct i2c_driver hawk2_driver = {
 	.driver = {
 		.name = "lg-hawk2",
 		.of_match_table = hawk2_of_match,
+		.pm = pm_sleep_ptr(&hawk2_pm_ops),
 	},
 };
 module_i2c_driver(hawk2_driver);

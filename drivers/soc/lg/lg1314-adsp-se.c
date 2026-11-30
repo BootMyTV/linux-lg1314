@@ -632,35 +632,14 @@ out:
  * Load the tuning and build the chain (not started). Returns the module that
  * reads the shared buffer. -ENOENT: no tuning file, use the plain chain.
  */
-int adsp_se_build(struct lg1314_adsp *adsp, struct adsp_se **sep, u32 *reader)
+/* se->lock held. */
+static int se_build_chain(struct adsp_se *se)
 {
 	static const u32 allfmt[8] = { 48000, 2, 32, 0, 0, 48000, 2, 32 };
 	static const u32 outctrl[7] = { 0, 48000, OUTCTRL_GAIN_0DB, 1, 0, 0, 0 };
 	u32 inoutfs[2] = { 48000, 48000 }, inp[2] = { 2, SE_ACMOD_STEREO }, ch = 2, fs = 48000;
-	struct adsp_se *se;
-	unsigned int i;
+	u32 bypass = 1;
 	int ret;
-
-	se = devm_kzalloc(adsp->dev, sizeof(*se), GFP_KERNEL);
-	if (!se)
-		return -ENOMEM;
-	se->adsp = adsp;
-	mutex_init(&se->lock);
-	se->enabled = true;
-	se->hdmi_port = -1;
-	se->hdmi_gain = MIX_GAIN_0DB;
-	INIT_DELAYED_WORK(&se->rate_work, se_hdmi_rate_work);
-	ret = firmware_request_nowarn(&se->fw, SE_FW, adsp->dev);
-	if (ret)
-		return -ENOENT;
-	ret = se_parse(se);
-	if (ret) {
-		dev_err(adsp->dev, "%s: bad file\n", SE_FW);
-		goto err;
-	}
-	for (i = 1; i < se->nsets; i++)
-		if (!strcmp(se->sets[i].name, SE_DEFAULT_MODE))
-			se->mode = i - 1;
 
 	ret = se_create(se, MOD_PCMCVT_P13, UID_PCMCVT_P13);
 	if (!ret)
@@ -703,13 +682,53 @@ int adsp_se_build(struct lg1314_adsp *adsp, struct adsp_se **sep, u32 *reader)
 		ret = se_apply(se, &se->sets[0]);
 	if (!ret)
 		ret = se_apply(se, &se->sets[1 + se->mode]);
+	if (!ret && !se->enabled)
+		ret = se_cmd(se, MOD_SE, SE_CMD_SET_BYPASS, &bypass, sizeof(bypass));
 	if (ret)
-		goto err;
+		return ret;
 
 	if (se_build_hdmi(se))
-		dev_warn(adsp->dev, "no HDMI input on the speaker chain\n");
+		dev_warn(se->adsp->dev, "no HDMI input on the speaker chain\n");
 	else
 		se->hdmi = true;
+	return 0;
+}
+
+/* With *sep set: build it again, keeping its settings. */
+int adsp_se_build(struct lg1314_adsp *adsp, struct adsp_se **sep, u32 *reader)
+{
+	struct adsp_se *se = *sep;
+	unsigned int i;
+	int ret;
+
+	if (!se) {
+		se = devm_kzalloc(adsp->dev, sizeof(*se), GFP_KERNEL);
+		if (!se)
+			return -ENOMEM;
+		se->adsp = adsp;
+		mutex_init(&se->lock);
+		se->enabled = true;
+		se->hdmi_port = -1;
+		se->hdmi_gain = MIX_GAIN_0DB;
+		INIT_DELAYED_WORK(&se->rate_work, se_hdmi_rate_work);
+		ret = firmware_request_nowarn(&se->fw, SE_FW, adsp->dev);
+		if (ret)
+			return -ENOENT;
+		ret = se_parse(se);
+		if (ret) {
+			dev_err(adsp->dev, "%s: bad file\n", SE_FW);
+			goto err;
+		}
+		for (i = 1; i < se->nsets; i++)
+			if (!strcmp(se->sets[i].name, SE_DEFAULT_MODE))
+				se->mode = i - 1;
+	}
+
+	mutex_lock(&se->lock);
+	ret = se_build_chain(se);
+	mutex_unlock(&se->lock);
+	if (ret)
+		goto err;
 
 	*sep = se;
 	*reader = MOD_PCMCVT_P13;
@@ -718,9 +737,27 @@ int adsp_se_build(struct lg1314_adsp *adsp, struct adsp_se **sep, u32 *reader)
 	return 0;
 
 err:
-	release_firmware(se->fw);
-	se->fw = NULL;
+	if (!*sep) {
+		release_firmware(se->fw);
+		se->fw = NULL;
+	}
 	return ret;
+}
+
+void adsp_se_lost(struct adsp_se *se)
+{
+	if (!se)
+		return;
+	cancel_delayed_work_sync(&se->rate_work);
+	mutex_lock(&se->lock);
+	se->hdmi = false;
+	se->hdmi_port = -1;
+	se->hdmi_branch = 0;
+	se->src_fs = 0;
+	se->hdmi_glue = 0;
+	se->hdmi_gain_uid = 0;
+	se->hdmi_glue_used = false;
+	mutex_unlock(&se->lock);
 }
 
 /* Hand the shared buffer to the chain's reader. */

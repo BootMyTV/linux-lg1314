@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-2.0
 /* DRM/KMS driver for the LG1314 display pipeline (LG OLED55B9PLA). */
 
+#include <linux/debugfs.h>
+#include <linux/delay.h>
+#include <linux/gpio/consumer.h>
 #include <linux/aperture.h>
 #include <linux/dma-mapping.h>
 #include <linux/i2c.h>
@@ -24,6 +27,7 @@
 #include <drm/drm_gem_dma_helper.h>
 #include <drm/drm_gem_framebuffer_helper.h>
 #include <drm/drm_managed.h>
+#include <drm/drm_modeset_helper.h>
 #include <drm/drm_print.h>
 #include <drm/drm_probe_helper.h>
 #include <drm/drm_simple_kms_helper.h>
@@ -46,6 +50,7 @@ static const struct {
 	[LG1314_REG_IMX]    = { IMX_PHYS, 0x100 },
 	[LG1314_REG_PE_HDR] = { 0xc9005800, 0x1400 },	/* HDR blocks, windows 0 and 1 */
 	[LG1314_REG_PE_ND]  = { 0xc9003000, 0x2000 },
+	[LG1314_REG_DE_OUT] = { 0xc900b000, 0x2000 },
 };
 
 void __iomem *lg1314_map(struct lg1314_drm *lg, u32 phys)
@@ -332,6 +337,14 @@ static void lg1314_crtc_atomic_enable(struct drm_crtc *crtc,
 	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, &lg->primary);
 	int ret;
 
+	/* the boot loader hands over a lit panel: EVDD off before the link is touched */
+	if (lg1314_panel_evdd_is_on(lg)) {
+		ret = lg1314_panel_evdd(lg, false);
+		if (ret)
+			return;
+		lg1314_ovi_disable(lg);
+	}
+
 	ret = lg1314_panel_vcc(lg, true);
 	if (ret)
 		return;
@@ -355,6 +368,7 @@ static void lg1314_crtc_atomic_enable(struct drm_crtc *crtc,
 		if (ret)
 			goto err_ovi;
 		lg->de_fw_loaded = true;
+		lg1314_video_de_release(lg);
 		if (!lg1314_de_wait_ready(lg)) {
 			lg1314_de_frame_lock(lg, lg1314_panel_hz(lg->refresh_mhz));
 			lg1314_hdr_init(lg);
@@ -369,15 +383,18 @@ static void lg1314_crtc_atomic_enable(struct drm_crtc *crtc,
 
 	ret = lg1314_panel_evdd(lg, true);
 	if (ret)
-		goto err_ovi;
+		goto err_evdd;
 
 	lg->enabled = true;
 	/* the planes were updated before the CRTC came up */
 	if (lg->cursor.state)
 		lg1314_cursor_show(lg, lg->cursor.state);
+	lg1314_video_crtc_enabled(lg);
 	drm_crtc_vblank_on(crtc);
 	return;
 
+err_evdd:
+	lg1314_panel_evdd(lg, false);
 err_ovi:
 	lg1314_ovi_disable(lg);
 err_vcc:
@@ -397,9 +414,13 @@ static void lg1314_crtc_atomic_disable(struct drm_crtc *crtc,
 		lg1314_cursor_hide(lg);
 		lg->enabled = false;
 		lg1314_osd_enable(lg, false);
-		lg1314_ovi_disable(lg);
 		lg1314_panel_evdd(lg, false);
-		lg1314_panel_vcc(lg, false);
+		lg1314_ovi_disable(lg);
+		/* stock never switches an OLED's Vcc off for power-off or suspend */
+		if (lg->keep_vcc)
+			msleep(LG1314_DATA_TO_PANEL_POW_OFF);
+		else
+			lg1314_panel_vcc(lg, false);
 	}
 
 	spin_lock_irq(&crtc->dev->event_lock);
@@ -867,6 +888,8 @@ static void lg1314_release_rmem(void *dev)
 	of_reserved_mem_device_release(dev);
 }
 
+static void lg1314_pm_debugfs_init(struct lg1314_drm *lg);
+
 static int lg1314_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -913,6 +936,13 @@ static int lg1314_probe(struct platform_device *pdev)
 			return -ENOMEM;
 	}
 
+	ret = lg1314_ovi_init(lg);
+	if (ret)
+		return ret;
+	lg->tcon_i2c_en = devm_gpiod_get_optional(dev, "tcon-i2c-enable", GPIOD_ASIS);
+	if (IS_ERR(lg->tcon_i2c_en))
+		return dev_err_probe(dev, PTR_ERR(lg->tcon_i2c_en), "tcon-i2c-enable gpio\n");
+
 	ret = lg1314_get_micom(lg);
 	if (ret)
 		return ret;
@@ -928,9 +958,6 @@ static int lg1314_probe(struct platform_device *pdev)
 	ret = lg1314_get_de_regions(lg);
 	if (ret)
 		goto err_micom;
-
-	/* Preserve lxboot's channel-power register value. */
-	lg->chpower_save = lg1314_rd(lg, LG1314_OVI_CHPOWER_REG);
 
 	ret = lg1314_init_mode_config(lg);
 	if (ret)
@@ -983,6 +1010,8 @@ static int lg1314_probe(struct platform_device *pdev)
 	if (ret)
 		goto err_video;
 	lg1314_de_debugfs_init(lg);
+	lg1314_ovi_debugfs_init(lg);
+	lg1314_pm_debugfs_init(lg);
 	lg1314_video_debugfs_init(lg);
 	lg1314_dpg_debugfs_init(lg);
 
@@ -1021,8 +1050,63 @@ static void lg1314_shutdown(struct platform_device *pdev)
 	struct lg1314_drm *lg = platform_get_drvdata(pdev);
 
 	lg1314_hdr_fini(lg);
+	lg->keep_vcc = true;
 	drm_atomic_helper_shutdown(&lg->drm);
 }
+
+static int lg1314_pm_suspend(struct device *dev)
+{
+	struct lg1314_drm *lg = dev_get_drvdata(dev);
+	int ret;
+
+	lg->keep_vcc = true;
+	ret = drm_mode_config_helper_suspend(&lg->drm);
+	lg->keep_vcc = false;
+	return ret;
+}
+
+/* The DE firmware doesn't survive STR. */
+static int lg1314_pm_resume(struct device *dev)
+{
+	struct lg1314_drm *lg = dev_get_drvdata(dev);
+
+	lg->de_fw_loaded = false;
+	return drm_mode_config_helper_resume(&lg->drm);
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(lg1314_pm_ops, lg1314_pm_suspend, lg1314_pm_resume);
+
+#ifdef CONFIG_DEBUG_FS
+/* "pm_cycle": this driver's suspend and resume, without a system suspend. */
+static ssize_t lg1314_pm_cycle_write(struct file *file, const char __user *ubuf,
+				     size_t count, loff_t *ppos)
+{
+	struct lg1314_drm *lg = file->private_data;
+	int ret;
+
+	ret = lg1314_pm_suspend(lg->dev);
+	if (ret)
+		return ret;
+	msleep(2000);
+	ret = lg1314_pm_resume(lg->dev);
+	return ret ? ret : count;
+}
+
+static const struct file_operations lg1314_pm_cycle_fops = {
+	.owner = THIS_MODULE,
+	.open = simple_open,
+	.write = lg1314_pm_cycle_write,
+	.llseek = default_llseek,
+};
+
+static void lg1314_pm_debugfs_init(struct lg1314_drm *lg)
+{
+	debugfs_create_file("pm_cycle", 0200, lg->drm.debugfs_root, lg,
+			    &lg1314_pm_cycle_fops);
+}
+#else
+static void lg1314_pm_debugfs_init(struct lg1314_drm *lg) { }
+#endif
 
 static const struct of_device_id lg1314_of_match[] = {
 	{ .compatible = "lge,lg1314-drm" },
@@ -1037,6 +1121,7 @@ static struct platform_driver lg1314_platform_driver = {
 	.driver = {
 		.name = "lg1314-drm",
 		.of_match_table = lg1314_of_match,
+		.pm = pm_sleep_ptr(&lg1314_pm_ops),
 	},
 };
 module_platform_driver(lg1314_platform_driver);

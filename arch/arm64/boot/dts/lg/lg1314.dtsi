@@ -82,6 +82,22 @@
 		method = "smc";
 	};
 
+	/* The fuse array, read through the EL3 firmware (lg1314_sip_svc.c). */
+	otp: efuse {
+		compatible = "lge,lg1314-otp";
+
+		nvmem-layout {
+			compatible = "fixed-layout";
+			#address-cells = <1>;
+			#size-cells = <1>;
+
+			/* lxboot DISP_Init: V-by-One output swing correction */
+			vx1_swing: vx1-swing@98 {
+				reg = <0x98 0x14>;
+			};
+		};
+	};
+
 	gic: interrupt-controller@c0001000 {
 		compatible = "arm,gic-400";
 		interrupt-controller;
@@ -241,6 +257,7 @@
 			interrupts = <GIC_SPI 98 IRQ_TYPE_LEVEL_HIGH>;
 			phys = <&usb0_phy>;
 			phy-names = "usb";
+			needs-reset-on-resume;
 			status = "okay";
 		};
 
@@ -250,6 +267,7 @@
 			interrupts = <GIC_SPI 100 IRQ_TYPE_LEVEL_HIGH>;
 			phys = <&usb1_phy>;
 			phy-names = "usb";
+			needs-reset-on-resume;
 			status = "okay";
 		};
 
@@ -259,6 +277,7 @@
 			interrupts = <GIC_SPI 102 IRQ_TYPE_LEVEL_HIGH>;
 			phys = <&usb2_phy>;
 			phy-names = "usb";
+			needs-reset-on-resume;
 			status = "okay";
 		};
 
@@ -266,19 +285,10 @@
 			compatible = "lge,lg115x-ehci", "generic-ehci";
 			reg = <0xc3300000 0x1000>;
 			interrupts = <GIC_SPI 70 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&usb3_phy>;
+			phy-names = "usb";
+			needs-reset-on-resume;
 			status = "okay";
-			#address-cells = <1>;
-			#size-cells = <1>;
-			ranges;
-
-			phy@c3300000 {
-				compatible = "lge,lg1k-usb2phy";
-				reg = <0xc3300000 0x20>, <0xc3480000 0x20>,
-				      <0xc930e41c 0x10>, <0xc930e424 0x04>;
-				reg-names = "base", "host", "phy", "phyrst";
-				phy-rst-msk = <0x01 0x01>;
-				status = "okay";
-			};
 		};
 
 		usb@c3004000 {
@@ -312,33 +322,24 @@
 			compatible = "lge,lg115x-ohci", "generic-ohci";
 			reg = <0xc3304000 0x1000>;
 			interrupts = <GIC_SPI 71 IRQ_TYPE_LEVEL_HIGH>;
+			phys = <&usb3_phy>;
+			phy-names = "usb";
 			status = "okay";
-			#address-cells = <1>;
-			#size-cells = <1>;
-			ranges;
-
-			phy@c3304000 {
-				compatible = "lge,lg1k-usb1phy";
-				reg = <0xc3304000 0x20>, <0xc3480000 0x20>,
-				      <0xc930e41c 0x10>, <0xc930e424 0x04>;
-				reg-names = "base", "host", "phy", "phyrst";
-				phy-rst-msk = <0x01 0x01>;
-				status = "okay";
-			};
 		};
 
 		/*
 		 * External host-port PHYs. Shared by each port's EHCI+OHCI pair;
 		 * they manage VBUS (ctrl-gpios, active high), PHY reset (phyrst)
-		 * and, on port 0, the GPIO pinmux. The internal port (c3300000)
-		 * has no VBUS gpio and is left to the boot firmware.
+		 * and, on port 0, the GPIO pinmux. The internal port (c3300000,
+		 * the Wi-Fi/BT combo) has no VBUS gpio. The driver also does the
+		 * ports' bring-up (PHY tuning, resets), as the boot firmware does.
 		 */
 		usb0_phy: usb-phy@c9303c04 {
 			compatible = "lge,lg1k-usb2phy";
-			reg = <0xc9303c04 0x10>, <0xc3000000 0x20>,
+			reg = <0xc9303c04 0x04>,
 			      <0xc3400000 0x20>, <0xc9303c00 0x04>,
 			      <0xc9308830 0x04>;
-			reg-names = "phy", "base", "host", "phyrst", "pinmux";
+			reg-names = "phy", "host", "phyrst", "pinmux";
 			phy-rst-msk = <0x01 0x01>;
 			gpio-pinmux = <0x60000000 0x60000000>;
 			ctrl-gpios = <&gpio11 2 0>;
@@ -348,9 +349,9 @@
 
 		usb1_phy: usb-phy@c9303c0c {
 			compatible = "lge,lg1k-usb2phy";
-			reg = <0xc9303c0c 0x10>, <0xc3100000 0x20>,
+			reg = <0xc9303c0c 0x04>,
 			      <0xc3410000 0x20>, <0xc9303c00 0x04>;
-			reg-names = "phy", "base", "host", "phyrst";
+			reg-names = "phy", "host", "phyrst";
 			phy-rst-msk = <0x02 0x02>;
 			ctrl-gpios = <&gpio11 7 0>;
 			ocd-gpios = <&gpio11 6 0>;
@@ -359,13 +360,34 @@
 
 		usb2_phy: usb-phy@c9303c14 {
 			compatible = "lge,lg1k-usb2phy";
-			reg = <0xc9303c14 0x10>, <0xc3200000 0x20>,
+			reg = <0xc9303c14 0x04>,
 			      <0xc3420000 0x20>, <0xc9303c00 0x04>;
-			reg-names = "phy", "base", "host", "phyrst";
+			reg-names = "phy", "host", "phyrst";
 			phy-rst-msk = <0x04 0x04>;
 			ctrl-gpios = <&gpio1 6 0>;
 			ocd-gpios = <&gpio1 2 0>;
 			#phy-cells = <0>;
+		};
+
+		usb3_phy: usb-phy@c930e41c {
+			compatible = "lge,lg1k-usb2phy";
+			reg = <0xc930e41c 0x04>, <0xc3480000 0x20>,
+			      <0xc930e424 0x04>;
+			reg-names = "phy", "host", "phyrst";
+			phy-rst-msk = <0x01 0x01>;
+			/* TX HS crossover 0, rise time 2, pre-emphasis pulse on */
+			lge,phy-param0 = <0xe180 0xc000>;
+			#phy-cells = <0>;
+		};
+
+		eth_ctrl: syscon@c3501000 {
+			compatible = "lge,lg1314-eth-ctrl", "syscon";
+			reg = <0xc3501000 0x100>;
+		};
+
+		eth_irq_route: syscon@c37c0000 {
+			compatible = "lge,lg1314-irq-route", "syscon";
+			reg = <0xc37c0000 0x100>;
 		};
 
 		eth0: ethernet@c3700000 {
@@ -383,6 +405,8 @@
 				reg = <0x1c>;
 				interrupts = <GIC_SPI 128 IRQ_TYPE_LEVEL_HIGH>;
 				isol-gpios = <&gpio17 5 1>, <&gpio17 6 1>;
+				lge,ctrl = <&eth_ctrl>;
+				lge,irq-route = <&eth_irq_route>;
 			};
 		};
 

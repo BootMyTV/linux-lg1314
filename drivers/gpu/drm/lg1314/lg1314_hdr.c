@@ -1421,17 +1421,14 @@ void lg1314_hdr_release_input(struct lg1314_drm *lg)
  * for the vendor's default 4000 nit, used until a stream's metadata says
  * otherwise), handed to the firmware, and the SDR register settings.
  */
-void lg1314_hdr_init(struct lg1314_drm *lg)
+static void hdr_load(struct lg1314_drm *lg, phys_addr_t area)
 {
 	const struct firmware *fwf;
 	struct lg1314_hdr_fw *fw;
-	phys_addr_t area = lg->de_mem.be.start + HDR_AREA_OFF;
-	u32 a = area, info = 0, wcg_size = 0;
+	u32 wcg_size = 0;
 	struct lg1314_hdr_tf *tf;
-	int i, ret;
+	int ret;
 
-	if (resource_size(&lg->de_mem.be) < HDR_AREA_OFF + HDR_AREA_SIZE)
-		return;
 	ret = request_firmware(&fwf, HDR_FW_NAME, lg->dev);
 	if (ret) {
 		dev_info(lg->dev, "%s not found: no HDR\n", HDR_FW_NAME);
@@ -1465,6 +1462,23 @@ void lg1314_hdr_init(struct lg1314_drm *lg)
 	if (!lg->hdr.area)
 		return;
 	lg->hdr.fw = fw;
+}
+
+/* Every time the DE firmware starts: it has none of the tables yet. */
+void lg1314_hdr_init(struct lg1314_drm *lg)
+{
+	phys_addr_t area = lg->de_mem.be.start + HDR_AREA_OFF;
+	u32 a = area, info = 0;
+	const struct lg1314_hdr_tf *tf;
+	int i;
+
+	if (resource_size(&lg->de_mem.be) < HDR_AREA_OFF + HDR_AREA_SIZE)
+		return;
+	if (!lg->hdr.fw)
+		hdr_load(lg, area);
+	if (!lg->hdr.fw)
+		return;
+	tf = lg->hdr.tf;
 
 	writel(HDR_AREA_VERSION, lg->hdr.area);
 	for (i = 1; i < 8; i++)
@@ -1484,7 +1498,10 @@ void lg1314_hdr_init(struct lg1314_drm *lg)
 	lg1314_de_cmd(lg, PQL_LOAD_HDR_INFO, &a, sizeof(a));
 	lg1314_de_cmd(lg, PQL_SET_HDR_INFO, &info, sizeof(info));
 	hdr_regs(lg, HDR_MODE_OFF);
-	lg->hdr.applied = true;
+	/* the next commit applies its metadata, the gamut LUT is loaded again */
+	lg->hdr.applied = false;
+	lg->hdr.wcg_loaded = false;
+	lg->hdr.wcg_section = -2;
 	dev_info(lg->dev, "HDR tables at %pa\n", &area);
 }
 

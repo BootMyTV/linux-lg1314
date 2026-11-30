@@ -483,25 +483,17 @@ static void video_vo_close(struct lg1314_drm *lg, struct lg1314_video *v)
 	lg1314_hdr_hdr10plus_reset(lg);
 }
 
-static void video_atomic_update(struct drm_plane *plane,
-				struct drm_atomic_state *state)
+static void video_update(struct drm_plane *plane, struct drm_plane_state *ps,
+			 const struct drm_display_mode *mode)
 {
-	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
 	struct lg1314_drm *lg = to_lg1314(plane->dev);
 	struct lg1314_video *v = to_video(plane);
 	struct drm_framebuffer *fb = ps->fb;
-	const struct drm_display_mode *mode;
 	struct lg1314_vdec_vo_frame f;
-	struct drm_crtc_state *cs;
 	struct lg1314_de_rect in, out;
 	u64 ts = 0;
 	u32 session = 0;
 	int ret, dovi = -ENOENT;
-
-	if (!fb || !ps->crtc || !ps->visible || !v->vdec)
-		return;
-	cs = drm_atomic_get_new_crtc_state(state, ps->crtc);
-	mode = &cs->mode;
 
 	/* A Dolby Vision stream's picture: its timestamp and composer image. */
 	if (fb->modifier == LG1314_FORMAT_MOD_NV12_8X4)
@@ -562,10 +554,12 @@ static void video_atomic_update(struct drm_plane *plane,
 	};
 	if (memcmp(&in, &v->in, sizeof(in)) || memcmp(&out, &v->out, sizeof(out))) {
 		ret = video_de_window(lg, v, &in, &out);
-		if (ret)
+		if (ret) {
 			drm_err(plane->dev, "video window setup failed: %d\n", ret);
-		v->in = in;
-		v->out = out;
+		} else {
+			v->in = in;
+			v->out = out;
+		}
 	}
 
 	f = (struct lg1314_vdec_vo_frame){
@@ -638,6 +632,33 @@ static void video_atomic_update(struct drm_plane *plane,
 		video_released(v, f.id);
 		return;
 	}	video_trace(v, 'w', f.id, f.addr_y);
+}
+
+/*
+ * Planes are committed before the CRTC is enabled, and the DE firmware only
+ * runs from the CRTC's enable on: until then the plane waits for the CRTC to
+ * replay it.
+ */
+static void video_atomic_update(struct drm_plane *plane,
+				struct drm_atomic_state *state)
+{
+	struct drm_plane_state *ps = drm_atomic_get_new_plane_state(state, plane);
+	struct lg1314_video *v = to_video(plane);
+
+	if (!ps->fb || !ps->crtc || !ps->visible || !v->vdec ||
+	    !to_lg1314(plane->dev)->enabled)
+		return;
+	video_update(plane, ps, &drm_atomic_get_new_crtc_state(state, ps->crtc)->mode);
+}
+
+void lg1314_video_crtc_enabled(struct lg1314_drm *lg)
+{
+	struct lg1314_video *v = &lg->video;
+	struct drm_plane_state *ps = v->plane.state;
+
+	if (!v->vdec || !ps || !ps->fb || !ps->crtc || !ps->visible)
+		return;
+	video_update(&v->plane, ps, &ps->crtc->state->mode);
 }
 
 static void video_atomic_disable(struct drm_plane *plane,

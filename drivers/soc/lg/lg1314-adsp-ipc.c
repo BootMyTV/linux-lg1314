@@ -116,6 +116,8 @@ static int adsp_send(struct lg1314_adsp *adsp, int dsp,
 	struct adsp_ring *r = &adsp->ring[dsp ? ADSP_RING_A2P : ADSP_RING_A2D];
 	int ret;
 
+	if (!READ_ONCE(adsp->running))
+		return -ENODEV;
 	mutex_lock(&adsp->tx_lock);
 	ret = ring_write(adsp, r, hdr, param);
 	if (!ret)

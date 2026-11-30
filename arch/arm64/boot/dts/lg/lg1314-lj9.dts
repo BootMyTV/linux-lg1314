@@ -196,6 +196,7 @@
 
 	display: display-subsystem {
 		compatible = "lge,lg1314-drm";
+		tcon-i2c-enable-gpios = <&gpio3 3 GPIO_ACTIVE_HIGH>;
 		memory-region = <&gfx_surface>, <&de_fw>, <&de_fw_m0>, <&de_prew>,
 				<&de_hdr>, <&de_frm>, <&de_vt>, <&kdrv_be>,
 				<&vdec_dpb>, <&vdec_shared0>, <&vdec_shared1>,
@@ -211,8 +212,8 @@
 		lge,vdec = <&vdec>;
 		lge,hdmirx = <&hdmirx>;
 		/* Factory white balance: cool, normal, warm */
-		nvmem-cells = <&factory_wb>;
-		nvmem-cell-names = "white-balance";
+		nvmem-cells = <&factory_wb>, <&vx1_swing>;
+		nvmem-cell-names = "white-balance", "vx1-swing";
 		/* OSD mixer vsync, DE sync pulses (video tick), DE IPC */
 		interrupts = <GIC_SPI 72 IRQ_TYPE_LEVEL_HIGH>,
 			     <GIC_SPI 105 IRQ_TYPE_LEVEL_HIGH>,

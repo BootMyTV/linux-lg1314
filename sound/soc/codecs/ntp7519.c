@@ -49,6 +49,7 @@ struct ntp7519_priv {
 	bool muted;
 	bool eq;
 	u8 eq_ctrl[NTP7519_EQ_CTRL_NUM];	/* as the firmware set them */
+	const char *fw;
 };
 
 /*
@@ -151,7 +152,12 @@ static const struct snd_soc_dapm_route ntp7519_dapm_routes[] = {
 	{ "OUT2", NULL, "AIFIN" },
 };
 
+static int ntp7519_suspend(struct snd_soc_component *component);
+static int ntp7519_resume(struct snd_soc_component *component);
+
 static const struct snd_soc_component_driver ntp7519_component = {
+	.suspend = ntp7519_suspend,
+	.resume = ntp7519_resume,
 	.controls = ntp7519_controls,
 	.num_controls = ARRAY_SIZE(ntp7519_controls),
 	.dapm_widgets = ntp7519_dapm_widgets,
@@ -219,13 +225,61 @@ static const struct reg_sequence ntp7519_post_fw[] = {
 	{ NTP7519_SOFT_MUTE, NTP7519_SOFT_MUTE_ALL },
 };
 
+/*
+ * Out of reset: the tuning, then the volume, EQ switch and mute as they were
+ * (the firmware leaves the EQ on).
+ */
+static int ntp7519_setup(struct ntp7519_priv *ntp)
+{
+	unsigned int val;
+	int i, ret;
+
+	ret = ntpfw_load(ntp->i2c, ntp->fw, NTP7519_FW_MAGIC);
+	if (ret)
+		return ret;
+	ret = regmap_multi_reg_write(ntp->regmap, ntp7519_post_fw,
+				     ARRAY_SIZE(ntp7519_post_fw));
+	/* one at a time: reads don't auto-increment */
+	for (i = 0; i < NTP7519_EQ_CTRL_NUM && !ret; i++) {
+		ret = regmap_read(ntp->regmap, NTP7519_EQ_CTRL + i, &val);
+		ntp->eq_ctrl[i] = val;
+	}
+	for (i = 0; i < NTP7519_EQ_CTRL_NUM && !ret && !ntp->eq; i++)
+		ret = regmap_write(ntp->regmap, NTP7519_EQ_CTRL + i, 0);
+	if (!ret)
+		ret = ntp7519_apply(ntp);
+	return ret;
+}
+
+/* They lose power in suspend-to-RAM. */
+static int ntp7519_suspend(struct snd_soc_component *component)
+{
+	struct ntp7519_priv *ntp = snd_soc_component_get_drvdata(component);
+
+	regmap_write(ntp->regmap, NTP7519_SOFT_MUTE, NTP7519_SOFT_MUTE_ALL);
+	return reset_control_assert(ntp->reset);
+}
+
+static int ntp7519_resume(struct snd_soc_component *component)
+{
+	struct ntp7519_priv *ntp = snd_soc_component_get_drvdata(component);
+	int ret;
+
+	ret = reset_control_deassert(ntp->reset);
+	if (ret)
+		return ret;
+	fsleep(20000);
+	mutex_lock(&ntp->lock);
+	ret = ntp7519_setup(ntp);
+	mutex_unlock(&ntp->lock);
+	return ret;
+}
+
 static int ntp7519_i2c_probe(struct i2c_client *i2c)
 {
 	struct device *dev = &i2c->dev;
 	struct ntp7519_priv *ntp;
-	unsigned int val;
-	const char *fw;
-	int i, ret;
+	int ret;
 
 	ntp = devm_kzalloc(dev, sizeof(*ntp), GFP_KERNEL);
 	if (!ntp)
@@ -234,9 +288,10 @@ static int ntp7519_i2c_probe(struct i2c_client *i2c)
 	mutex_init(&ntp->lock);
 	ntp->vol = NTP7519_MASTER_VOL_DEFAULT;
 	ntp->muted = true;
+	ntp->eq = true;
 	i2c_set_clientdata(i2c, ntp);
 
-	ret = device_property_read_string(dev, "firmware-name", &fw);
+	ret = device_property_read_string(dev, "firmware-name", &ntp->fw);
 	if (ret)
 		return dev_err_probe(dev, ret, "no firmware-name\n");
 
@@ -263,26 +318,16 @@ static int ntp7519_i2c_probe(struct i2c_client *i2c)
 		return ret;
 	fsleep(20000);
 
-	ret = ntpfw_load(i2c, fw, NTP7519_FW_MAGIC);
+	ret = ntp7519_setup(ntp);
 	if (ret)
 		goto err_reset;
-	ret = regmap_multi_reg_write(ntp->regmap, ntp7519_post_fw,
-				     ARRAY_SIZE(ntp7519_post_fw));
-	/* one at a time: reads don't auto-increment */
-	for (i = 0; i < NTP7519_EQ_CTRL_NUM && !ret; i++) {
-		ret = regmap_read(ntp->regmap, NTP7519_EQ_CTRL + i, &val);
-		ntp->eq_ctrl[i] = val;
-	}
-	if (ret)
-		goto err_reset;
-	ntp->eq = true;
 
 	ret = devm_snd_soc_register_component(dev, &ntp7519_component, &ntp7519_dai, 1);
 	if (ret) {
 		dev_err_probe(dev, ret, "failed to register component\n");
 		goto err_reset;
 	}
-	dev_info(dev, "loaded %s\n", fw);
+	dev_info(dev, "loaded %s\n", ntp->fw);
 	return 0;
 
 err_reset:

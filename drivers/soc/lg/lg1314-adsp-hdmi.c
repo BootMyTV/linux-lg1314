@@ -100,6 +100,17 @@ void adsp_hdmi_init(struct lg1314_adsp *adsp)
 	schedule_delayed_work(&h->lookup, 0);
 }
 
+void adsp_hdmi_restart(struct lg1314_adsp *adsp)
+{
+	struct adsp_hdmi *h = adsp->hdmi;
+
+	if (!h || !h->rx)
+		return;
+	cancel_work_sync(&h->update);
+	h->port = -1;
+	schedule_work(&h->update);
+}
+
 void adsp_hdmi_exit(struct lg1314_adsp *adsp)
 {
 	struct adsp_hdmi *h = adsp->hdmi;

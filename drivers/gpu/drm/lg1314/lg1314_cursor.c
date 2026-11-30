@@ -39,6 +39,7 @@ static const u32 lg1314_cursor_formats[] = {
 /* The layer's channel order and byte swap: as OSD0's linear scanout. */
 void lg1314_cursor_hw_init(struct lg1314_drm *lg)
 {
+	lg1314_osd_layer_init(lg, CSR_CTRL_BASE);
 	lg1314_wr(lg, CSR_REG(OSD_CTRL_SWAP), OSD_SWAP_LINEAR);
 	lg1314_wr(lg, CSR_REG(OSD_CTRL_PDEC),
 		  (lg1314_rd(lg, CSR_REG(OSD_CTRL_PDEC)) & ~OSD_PDEC_CH_MASK) |
@@ -127,6 +128,7 @@ void lg1314_cursor_show(struct lg1314_drm *lg, struct drm_plane_state *ps)
 	hdr[6] = addr;
 	for (i = 0; i < 7; i++)
 		lg1314_wr(lg, CSR_REG(OSD_CTRL_HDR0 + i * 4), hdr[i]);
+	lg1314_wr(lg, CSR_REG(OSD_BASE_ADDR), addr);
 
 	/* latched at the next vsync */
 	lg1314_wr(lg, CSR_REG(OSD_CTRL_MAIN),

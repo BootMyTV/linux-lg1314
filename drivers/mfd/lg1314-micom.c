@@ -17,6 +17,10 @@
  * A forced power-off the MICOM may have armed before the kernel came up (a
  * power-key press during boot) is cancelled at probe.
  *
+ * Suspend-to-RAM: after an instant wake the MICOM cuts power again within
+ * seconds unless the host reports the active state. It also keeps the combo
+ * powered throughout, with stale firmware, so the combo is power-cycled too.
+ *
  * Commands are plain I2C writes (no register address); queries write an opcode
  * and read the reply. Every transfer is retried, as the vendor stack does.
  */
@@ -27,12 +31,29 @@
 #include <linux/mfd/lg1314-micom.h>
 #include <linux/module.h>
 #include <linux/of.h>
+#include <linux/pm.h>
+#include <linux/suspend.h>
 #include <linux/workqueue.h>
 
 #define MICOM_RETRIES		3
 
 #define MICOM_CMD_COMBO_POWER	0xd2
 #define MICOM_CMD_COMBO_RESET	0x94
+#define MICOM_CMD_POWERON_REASON	0x21
+#define MICOM_CMD_HOST_READY		0x23
+#define MICOM_CMD_POWER_STATE		0x25
+#define MICOM_CMD_INSTANT		0x26	/* {state, power-off reason, real} */
+#define MICOM_CMD_INSTANT_TIMEOUT	0xd5
+#define MICOM_QRY_POWERON_REASON	0x9a
+
+#define MICOM_POWER_STATE_ACTIVE	0x03
+#define MICOM_POWER_STATE_SUSPEND	0x07
+#define MICOM_HOST_READY_NORMAL		0x02
+#define MICOM_POWERON_BY_REMOTE_KEY	0x20
+#define MICOM_POWERON_BY_LAST_SUSPEND	0x3a
+#define MICOM_POWEROFF_BY_CPU_CMD	0x00
+#define MICOM_INSTANT_TIMEOUT		0x28
+#define MICOM_INSTANT_REAL		1
 
 /* Combo off time for the boot-time power cycle, and power-to-reset delay. */
 #define COMBO_OFF_MS		500
@@ -41,6 +62,9 @@
 struct lg1314_micom_priv {
 	struct lg1314_micom micom;	/* first: it is the i2c clientdata */
 	struct work_struct combo_work;
+	struct notifier_block pm_nb;
+	bool armed;
+	bool combo_off;
 };
 
 int lg1314_micom_cmd(struct lg1314_micom *micom, const u8 *buf, size_t len)
@@ -115,9 +139,29 @@ static const struct mfd_cell lg1314_micom_cells[] = {
 	{ .name = "lg1314-micom-gpio" },
 };
 
+/*
+ * Powered on only once its USB host has resumed and found the port empty, so
+ * it enumerates as a new device rather than being reset-resumed.
+ */
+static int lg1314_micom_pm_notify(struct notifier_block *nb, unsigned long action,
+				  void *data)
+{
+	struct lg1314_micom_priv *priv = container_of(nb, struct lg1314_micom_priv, pm_nb);
+	int ret;
+
+	if (action != PM_POST_SUSPEND || !priv->combo_off)
+		return NOTIFY_DONE;
+	priv->combo_off = false;
+	ret = micom_combo_set(&priv->micom, true);
+	if (ret)
+		dev_warn(priv->micom.dev, "Wi-Fi/BT combo power-on failed: %d\n", ret);
+	return NOTIFY_OK;
+}
+
+static void lg1314_micom_activate(struct lg1314_micom_priv *priv);
+
 static int lg1314_micom_probe(struct i2c_client *client)
 {
-	static const u8 cancel_poweroff = LG1314_MICOM_CMD_CANCEL_POWEROFF;
 	struct device *dev = &client->dev;
 	struct lg1314_micom_priv *priv;
 	int ret;
@@ -130,10 +174,7 @@ static int lg1314_micom_probe(struct i2c_client *client)
 	INIT_WORK(&priv->combo_work, micom_combo_cycle_work);
 	i2c_set_clientdata(client, &priv->micom);
 
-	ret = lg1314_micom_cmd(&priv->micom, &cancel_poweroff, 1);
-	if (ret)
-		dev_warn(dev, "failed to cancel pending forced power-off: %d\n",
-			 ret);
+	lg1314_micom_activate(priv);
 
 	/*
 	 * Children (the RTC) first and synchronously, so the RTC exists by the
@@ -147,6 +188,8 @@ static int lg1314_micom_probe(struct i2c_client *client)
 		return ret;
 
 	schedule_work(&priv->combo_work);
+	priv->pm_nb.notifier_call = lg1314_micom_pm_notify;
+	register_pm_notifier(&priv->pm_nb);
 	return 0;
 }
 
@@ -154,6 +197,7 @@ static void lg1314_micom_remove(struct i2c_client *client)
 {
 	struct lg1314_micom_priv *priv = i2c_get_clientdata(client);
 
+	unregister_pm_notifier(&priv->pm_nb);
 	cancel_work_sync(&priv->combo_work);
 }
 
@@ -169,6 +213,133 @@ static void lg1314_micom_shutdown(struct i2c_client *client)
 			 ret);
 }
 
+
+static int lg1314_micom_suspend(struct device *dev)
+{
+	static const u8 timeout[] = {
+		MICOM_CMD_INSTANT_TIMEOUT, MICOM_INSTANT_TIMEOUT,
+	};
+	static const u8 reason[] = {
+		MICOM_CMD_POWERON_REASON, MICOM_POWERON_BY_LAST_SUSPEND,
+	};
+	static const u8 instant[] = {
+		MICOM_CMD_INSTANT, MICOM_POWER_STATE_SUSPEND,
+		MICOM_POWEROFF_BY_CPU_CMD, MICOM_INSTANT_REAL,
+	};
+	struct lg1314_micom_priv *priv = dev_get_drvdata(dev);
+	struct lg1314_micom *micom = &priv->micom;
+	int ret;
+
+	if (pm_suspend_target_state != PM_SUSPEND_MEM)
+		return 0;
+
+	/* set first: a partial arm must be undone too */
+	priv->armed = true;
+
+	ret = lg1314_micom_cmd(micom, timeout, sizeof(timeout));
+	if (!ret)
+		ret = lg1314_micom_cmd(micom, reason, sizeof(reason));
+	if (!ret)
+		ret = lg1314_micom_cmd(micom, instant, sizeof(instant));
+	if (ret) {
+		/* a failed suspend gets no resume call */
+		dev_err(dev, "failed to arm suspend-to-RAM: %d\n", ret);
+		lg1314_micom_activate(priv);
+		return ret;
+	}
+	return 0;
+}
+
+/*
+ * At cold boot too: until the host reports ready, the MICOM handles the power
+ * key itself and queues only its release. The power-on reason replaces the
+ * "last suspend" one; left set, a later power-off doesn't cut power.
+ */
+static void lg1314_micom_activate(struct lg1314_micom_priv *priv)
+{
+	static const u8 cancel_poweroff = LG1314_MICOM_CMD_CANCEL_POWEROFF;
+	static const u8 host_ready[] = {
+		MICOM_CMD_HOST_READY, MICOM_HOST_READY_NORMAL,
+	};
+	struct lg1314_micom *micom = &priv->micom;
+	struct device *dev = micom->dev;
+	u8 active[] = { MICOM_CMD_POWER_STATE, MICOM_POWER_STATE_ACTIVE, 0 };
+	u8 poweron[] = { MICOM_CMD_POWERON_REASON, 0 };
+	u8 reason;
+	int ret;
+
+	priv->armed = false;
+
+	ret = lg1314_micom_cmd(micom, &cancel_poweroff, 1);
+	if (ret)
+		dev_warn(dev, "failed to cancel forced power-off: %d\n", ret);
+
+	ret = lg1314_micom_query(micom, MICOM_QRY_POWERON_REASON, &reason, 1);
+	if (ret) {
+		dev_warn(dev, "failed to read power-on reason: %d\n", ret);
+		reason = MICOM_POWERON_BY_REMOTE_KEY;
+	}
+	active[2] = reason;
+	poweron[1] = reason;
+
+	ret = lg1314_micom_cmd(micom, active, sizeof(active));
+	if (ret)
+		dev_err(dev, "failed to report active power state: %d\n", ret);
+
+	ret = lg1314_micom_cmd(micom, poweron, sizeof(poweron));
+	if (ret)
+		dev_warn(dev, "failed to set power-on reason: %d\n", ret);
+
+	ret = lg1314_micom_cmd(micom, host_ready, sizeof(host_ready));
+	if (ret)
+		dev_warn(dev, "failed to send host-ready: %d\n", ret);
+
+	dev_dbg(dev, "active, power-on reason %#04x\n", reason);
+}
+
+static int lg1314_micom_resume(struct device *dev)
+{
+	struct lg1314_micom_priv *priv = dev_get_drvdata(dev);
+
+	if (priv->armed)
+		lg1314_micom_activate(priv);
+	return 0;
+}
+
+static int lg1314_micom_suspend_late(struct device *dev)
+{
+	struct lg1314_micom_priv *priv = dev_get_drvdata(dev);
+	int ret;
+
+	if (!priv->armed)
+		return 0;
+	cancel_work_sync(&priv->combo_work);
+	ret = micom_combo_set(&priv->micom, false);
+	if (ret)
+		dev_warn(dev, "Wi-Fi/BT combo power-off failed: %d\n", ret);
+	priv->combo_off = true;
+	return 0;
+}
+
+/* The MICOM powers the combo back on with the SoC. */
+static int lg1314_micom_resume_early(struct device *dev)
+{
+	struct lg1314_micom_priv *priv = dev_get_drvdata(dev);
+	int ret;
+
+	if (!priv->combo_off)
+		return 0;
+	ret = micom_combo_set(&priv->micom, false);
+	if (ret)
+		dev_warn(dev, "Wi-Fi/BT combo power-off failed: %d\n", ret);
+	return 0;
+}
+
+static const struct dev_pm_ops lg1314_micom_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(lg1314_micom_suspend, lg1314_micom_resume)
+	LATE_SYSTEM_SLEEP_PM_OPS(lg1314_micom_suspend_late, lg1314_micom_resume_early)
+};
+
 static const struct of_device_id lg1314_micom_of_match[] = {
 	{ .compatible = "lge,lg1314-micom" },
 	{ }
@@ -179,6 +350,7 @@ static struct i2c_driver lg1314_micom_driver = {
 	.driver = {
 		.name		= "lg1314-micom",
 		.of_match_table	= lg1314_micom_of_match,
+		.pm		= pm_sleep_ptr(&lg1314_micom_pm_ops),
 	},
 	.probe		= lg1314_micom_probe,
 	.remove		= lg1314_micom_remove,

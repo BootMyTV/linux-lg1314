@@ -157,9 +157,24 @@ void lg1314_osd_detach(struct lg1314_drm *lg)
  * Port of FBDEV_M19_CMN_InitHW + SetupSRScaler: program the OSD display
  * geometry (3840x2160 output) and enable the SR 2x scaler (1920 -> 3840).
  */
+static void osd_write_scan_mode(struct lg1314_drm *lg, bool afbc);
+
+/* FBDEV_M19_InitOSDLayer: header from the registers, latched on the ready flag. */
+void lg1314_osd_layer_init(struct lg1314_drm *lg, u32 ctrl_base)
+{
+	osd_rmw(lg, OSD_BANK_PHYS + ctrl_base + OSD_CTRL_MAIN,
+		OSD_HDR_SRC_REG | OSD_HDR_READY_EN | OSD_V_REVERSE | OSD_MANUAL_DLR,
+		OSD_HDR_SRC_REG | OSD_HDR_READY_EN | FIELD_PREP(OSD_MANUAL_DLR, 2));
+}
+
+/* FBDEV_M19_InitHW, with FBDEV_M19_CMN_InitHW and the SR scaler setup. */
 void lg1314_osd_init(struct lg1314_drm *lg)
 {
 	int i;
+
+	lg1314_wr(lg, OSD_TOP_PHYS + OSD_TOP_CTRL_AUTO_INIT, OSD_AUTO_INIT_BLEND);
+	lg1314_wr(lg, OSD_TOP_PHYS + OSD_TOP_CTRL_INTR_PULSE, OSD_INTR_PULSE_VAL);
+	lg1314_wr(lg, OSD_TOP_PHYS + OSD_TOP_CTRL_SPATH, OSD_SPATH_VAL);
 
 	lg1314_wr(lg, OSD_TOP_INIT_A_PHYS, OSD_TOP_INIT_A_VAL);
 	lg1314_wr(lg, OSD_TOP_INIT_B_PHYS, OSD_TOP_INIT_B_VAL);
@@ -191,6 +206,12 @@ void lg1314_osd_init(struct lg1314_drm *lg)
 	lg->osd_sharpen = -1;
 	lg1314_osd_sharpen_update(lg);
 	osd_adjust_attach(lg);
+
+	osd_write_scan_mode(lg, false);
+
+	lg1314_osd_layer_init(lg, OSD0_CTRL_BASE);
+
+	lg1314_wr(lg, OSD_TOP_PHYS + OSD_TOP_PIC_INIT, OSD_PIC_INIT_ALL);
 }
 
 void lg1314_osd_enable(struct lg1314_drm *lg, bool on)
@@ -217,16 +238,13 @@ void lg1314_osd_layer(struct lg1314_drm *lg, bool on)
 }
 
 /*
- * Switch OSD0 between linear and AFBC scanout (FBDEV_M19_CMN_SetupFBC): the
- * AFBC decoder path, its auto init, bitmap-only mode, and the byte/channel
- * order the decoder output needs. Only on change.
+ * Linear or AFBC scanout for OSD0 (FBDEV_M19_CMN_SetupFBC): the AFBC decoder
+ * path, its auto init, bitmap-only mode, and the byte/channel order the
+ * decoder output needs.
  */
-static void osd_set_afbc(struct lg1314_drm *lg, bool afbc)
+static void osd_write_scan_mode(struct lg1314_drm *lg, bool afbc)
 {
 	u32 dpath = lg1314_rd(lg, OSD_TOP_PHYS + OSD_TOP_CTRL_DPATH);
-
-	if (!!(dpath & OSD_DPATH_AFBC_EN) == afbc)
-		return;
 
 	lg1314_wr(lg, OSD_TOP_PHYS + OSD_TOP_CTRL_DPATH,
 		  afbc ? dpath | OSD_DPATH_AFBC_EN : dpath & ~OSD_DPATH_AFBC_EN);
@@ -238,6 +256,15 @@ static void osd_set_afbc(struct lg1314_drm *lg, bool afbc)
 		afbc ? OSD_PDEC_CH_AFBC : OSD_PDEC_CH_LINEAR);
 	osd_rmw(lg, OSD0_REG(OSD_CTRL_MAIN), OSD_BITMAP_ONLY,
 		afbc ? OSD_BITMAP_ONLY : 0);
+}
+
+/* On flips: only on change. */
+static void osd_set_afbc(struct lg1314_drm *lg, bool afbc)
+{
+	u32 dpath = lg1314_rd(lg, OSD_TOP_PHYS + OSD_TOP_CTRL_DPATH);
+
+	if (!!(dpath & OSD_DPATH_AFBC_EN) != afbc)
+		osd_write_scan_mode(lg, afbc);
 }
 
 /*
@@ -298,6 +325,8 @@ void lg1314_osd_flip(struct lg1314_drm *lg, u32 fb_phys, u32 pitch,
 
 	for (i = 0; i < 7; i++)
 		lg1314_wr(lg, OSD0_REG(OSD_CTRL_HDR0 + i * 4), hdr[i]);
+	/* the OSD reads a header from here even in register mode */
+	lg1314_wr(lg, OSD0_REG(OSD_BASE_ADDR), fb_phys);
 
 	/*
 	 * Buffer mode lets the OSD use scaler memory as extra line memory for

@@ -6,14 +6,13 @@
  * The MICOM owns the IR receiver and queues decoded key events; the host polls
  * them with query 0xc0, which returns {type, code, ~code} and dequeues it
  * ({0xff, 0xff, 0xff} = nothing pending). Types: 0x02 remote press, 0x03
- * remote repeat, 0x0a remote release; codes are the command byte of LG's NEC
- * IR frames.
+ * remote repeat, 0x0a remote release, 0x11 a release that carries its press;
+ * codes are the command byte of LG's NEC IR frames.
  *
  * Only the power key (code 0x08) is reported, as KEY_POWER: the remote also
  * sends keys over Bluetooth LE when paired, which reach the system through
- * their own driver. Every other event is drained and dropped. The power key
- * has been seen arriving as a lone release event, so either type counts, and
- * a press followed by its release is reported once.
+ * their own driver. Every other event is drained and dropped. A lone release
+ * doesn't count: the press that woke the TV from suspend leaves one queued.
  *
  * On a power key press the MICOM also arms a timer (~8 s) after which it cuts
  * power to the SoC regardless of what the host is doing. Command 0x52 cancels
@@ -32,6 +31,7 @@
 #define MICOM_KEY_REMOTE_PRESS	0x02
 #define MICOM_KEY_REMOTE_REPEAT	0x03
 #define MICOM_KEY_REMOTE_RELEASE 0x0a
+#define MICOM_KEY_REMOTE_TAP	0x11
 #define MICOM_KEY_NONE		0xff
 
 #define LG_IR_CODE_POWER	0x08
@@ -41,7 +41,6 @@
 
 struct micom_pwrkey {
 	struct lg1314_micom *micom;
-	bool pressed;	/* KEY_POWER reported for a press, awaiting its release */
 };
 
 static void micom_pwrkey_report(struct input_dev *input)
@@ -73,21 +72,8 @@ static void micom_pwrkey_poll(struct input_dev *input)
 		if ((ev[1] ^ ev[2]) != 0xff || ev[1] != LG_IR_CODE_POWER)
 			continue;
 
-		switch (ev[0]) {
-		case MICOM_KEY_REMOTE_PRESS:
-			if (!pk->pressed) {
-				micom_pwrkey_report(input);
-				pk->pressed = true;
-			}
-			break;
-		case MICOM_KEY_REMOTE_RELEASE:
-			if (!pk->pressed)
-				micom_pwrkey_report(input);
-			pk->pressed = false;
-			break;
-		default:	/* repeats while held: already reported */
-			break;
-		}
+		if (ev[0] == MICOM_KEY_REMOTE_PRESS || ev[0] == MICOM_KEY_REMOTE_TAP)
+			micom_pwrkey_report(input);
 	}
 }
 

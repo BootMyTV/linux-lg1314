@@ -80,6 +80,7 @@ struct adsp_out {
 	u32 glue, mod;
 	u32 mixer;			/* host glue (in 0), HDMI (in 1) -> output */
 	struct adsp_se *se;		/* speakers through the sound engine */
+	bool built;			/* the chain was built once */
 	struct snd_soc_component *component;
 	bool hold;			/* codecs unmuted without a stream (HDMI audio) */
 	struct work_struct hold_work;
@@ -437,7 +438,8 @@ static int adsp_out_init_se(struct adsp_out *o, u32 reader)
 
 	o->slots = 2;
 	o->au_bytes = OUT_AU_FRAMES * o->slots * sizeof(s32);
-	o->au = devm_kzalloc(adsp->dev, o->au_bytes, GFP_KERNEL);
+	if (!o->au)
+		o->au = devm_kzalloc(adsp->dev, o->au_bytes, GFP_KERNEL);
 	if (!o->au)
 		return -ENOMEM;
 	o->sb = adsp_shbuf_alloc(adsp, OUT_DSP, reader, OUT_SHBUF_AUS * o->au_bytes,
@@ -489,33 +491,37 @@ static void adsp_out_hdmi_detach(struct adsp_out *o, u32 hdmi_out)
 	adsp_module_cmd(o->adsp, o->mixer, ADSP_MOD_START, NULL, 0, NULL, 0);
 }
 
-/* Build an output's chain, prime it with silence and start it. */
-static int adsp_out_init(struct lg1314_adsp *adsp, struct adsp_out *o, int index)
+/*
+ * Build an output's chain on the DSPs, prime it with silence and start it.
+ * After a DSP restart: the same kind of chain as the first time.
+ */
+static int adsp_out_build(struct adsp_out *o)
 {
-	const struct adsp_out_desc *desc = &adsp_outs[index];
+	const struct adsp_out_desc *desc = o->desc;
+	struct lg1314_adsp *adsp = o->adsp;
 	struct device *dev = adsp->dev;
 	u32 reader, hdmi_out;
 	int ret;
 
-	o->adsp = adsp;
-	o->desc = desc;
-	o->index = index;
-	o->slots = desc->slots;
-	spin_lock_init(&o->lock);
-	INIT_WORK(&o->fill_work, adsp_out_fill);
-	INIT_WORK(&o->hold_work, adsp_out_hold_work);
+	if (o->index == OUT_SPEAKER && speaker_se && (o->se || !o->built)) {
+		bool rebuild = o->se;
 
-	if (index == OUT_SPEAKER && speaker_se) {
+		o->built = true;
 		ret = adsp_se_build(adsp, &o->se, &reader);
 		if (!ret)
 			return adsp_out_init_se(o, reader);
+		if (rebuild)
+			return ret;
 		if (ret != -ENOENT)
 			dev_warn(dev, "sound engine chain: %d, using the plain one\n", ret);
 		o->se = NULL;
 	}
+	o->built = true;
 
+	o->slots = desc->slots;
 	o->au_bytes = OUT_AU_FRAMES * o->slots * sizeof(s32);
-	o->au = devm_kzalloc(dev, o->au_bytes, GFP_KERNEL);
+	if (!o->au)
+		o->au = devm_kzalloc(dev, o->au_bytes, GFP_KERNEL);
 	if (!o->au)
 		return -ENOMEM;
 	ret = adsp_module_create(adsp, OUT_DSP, "glue", &o->glue);
@@ -549,6 +555,17 @@ static int adsp_out_init(struct lg1314_adsp *adsp, struct adsp_out *o, int index
 	return adsp_module_cmd(adsp, o->mod, ADSP_MOD_START, NULL, 0, NULL, 0);
 }
 
+static int adsp_out_init(struct lg1314_adsp *adsp, struct adsp_out *o, int index)
+{
+	o->adsp = adsp;
+	o->desc = &adsp_outs[index];
+	o->index = index;
+	spin_lock_init(&o->lock);
+	INIT_WORK(&o->fill_work, adsp_out_fill);
+	INIT_WORK(&o->hold_work, adsp_out_hold_work);
+	return adsp_out_build(o);
+}
+
 /* The output's DAI device, on its DT node (none: the output has no DAI). */
 static int adsp_out_add_dai(struct adsp_out *o)
 {
@@ -577,20 +594,27 @@ static int adsp_out_add_dai(struct adsp_out *o)
 	return 0;
 }
 
-static void adsp_out_exit(struct adsp_out *o)
+static void adsp_out_detach(struct adsp_out *o)
 {
 	struct lg1314_adsp *adsp = o->adsp;
 
+	if (o->sb && !IS_ERR(o->sb)) {
+		mutex_lock(&adsp->shbuf_lock);
+		o->sb->on_read = NULL;
+		mutex_unlock(&adsp->shbuf_lock);
+	}
+	cancel_work_sync(&o->fill_work);
+}
+
+static void adsp_out_exit(struct adsp_out *o)
+{
+	if (!o->adsp)
+		return;
 	if (o->pdev) {
 		platform_device_unregister(o->pdev);
 		o->pdev = NULL;
 	}
-	if (!o->sb || IS_ERR(o->sb))
-		return;
-	mutex_lock(&adsp->shbuf_lock);
-	o->sb->on_read = NULL;
-	mutex_unlock(&adsp->shbuf_lock);
-	cancel_work_sync(&o->fill_work);
+	adsp_out_detach(o);
 	cancel_work_sync(&o->hold_work);
 	o->component = NULL;
 	if (o->desc->teardown)
@@ -709,6 +733,52 @@ static void adsp_pcm_attach_hdmi(struct lg1314_adsp *adsp)
 
 	if (ret)
 		dev_warn(adsp->dev, "no HDMI input audio: %d\n", ret);
+}
+
+/* The ALSA side stays: its streams are suspended until adsp_pcm_rebuild(). */
+void adsp_pcm_lost(struct lg1314_adsp *adsp)
+{
+	struct adsp_pcm *pcm = adsp->pcm;
+	int i;
+
+	if (!pcm)
+		return;
+	mutex_lock(&pcm->hdmi_lock);
+	for (i = 0; i < OUT_NUM; i++) {
+		struct adsp_out *o = &pcm->out[i];
+
+		adsp_out_detach(o);
+		o->sb = NULL;
+		o->glue = 0;
+		o->mod = 0;
+		o->mixer = 0;
+		adsp_se_lost(o->se);
+		if (READ_ONCE(o->hold)) {
+			WRITE_ONCE(o->hold, false);
+			schedule_work(&o->hold_work);
+		}
+	}
+	pcm->hdmi_port = -1;
+	pcm->hdmi_on = -1;
+	pcm->hdmi_out = 0;
+	mutex_unlock(&pcm->hdmi_lock);
+}
+
+int adsp_pcm_rebuild(struct lg1314_adsp *adsp)
+{
+	struct adsp_pcm *pcm = adsp->pcm;
+	int i, ret = 0;
+
+	mutex_lock(&pcm->hdmi_lock);
+	for (i = 0; i < OUT_NUM && !ret; i++) {
+		ret = adsp_out_build(&pcm->out[i]);
+		if (ret)
+			dev_err(adsp->dev, "%s: %d\n", adsp_outs[i].module, ret);
+	}
+	mutex_unlock(&pcm->hdmi_lock);
+	if (!ret)
+		adsp_pcm_attach_hdmi(adsp);
+	return ret;
 }
 
 /*

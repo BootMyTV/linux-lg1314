@@ -1,11 +1,11 @@
 /* SPDX-License-Identifier: GPL-2.0 */
 /*
- * OVI bring-up table for VX1 / 3840x2160 / 120 Hz / RGBW (OLED55B9PLA link).
+ * OVI bring-up for the OLED55B9PLA link (VX1, 3840x2160, 120 Hz), as lxboot's
+ * DISP_Init does it for this panel (output type 1, 120 Hz, resolution 4).
  *
  * entry = { addr, val }; opcode = addr & 0x3:
  *   0 WRITE : writel(val, addr)   1 WAIT : udelay(val)
- *   2 CHECK : val 1=READ_START 0=CHECK_END (bracketed regs are preserved),
- *             val>=0xA0 selects a rev-specific set
+ *   2 CHECK : val>=0xA0 selects a rev-specific set
  * Register addresses are 4-byte aligned so always decode as WRITE.
  */
 
@@ -24,7 +24,6 @@ struct lg1314_ovi_reg {
 #define LG1314_OVI_OP_WAIT	0x1
 #define LG1314_OVI_OP_CHECK	0x2
 #define LG1314_OVI_CHECK_END	0x0
-#define LG1314_OVI_READ_START	0x1
 #define LG1314_OVI_SET_A0_START	0xa0
 #define LG1314_OVI_SET_B0_START	0xb0
 
@@ -57,9 +56,7 @@ static const struct lg1314_ovi_reg lg1314_ovi_4k120_vx1_16lane[] = {
 	{ 0xc9070238, 0x00000000 }, /* tcon_rgb_sel0 */
 	{ 0xc9070250, 0x00000780 }, /* horizontal mode = 1920 */
 
-	{ 0x00000002, 0x00000001 }, /* READ_START */
-	{ 0xc9070300, 0x00000000 }, /* tcon_ddiv_mode (preserved) */
-	{ 0x00000002, 0x00000000 }, /* CHECK_END */
+	{ 0xc9070300, 0x00001103 }, /* tcon_ddiv_mode */
 
 	{ 0xc9070304, 0x00020043 }, /* tcon_ddiv_hblank */
 	{ 0xc9070308, 0x00000f00 }, /* tcon_ddiv_hwidth = 3840 */
@@ -73,14 +70,12 @@ static const struct lg1314_ovi_reg lg1314_ovi_4k120_vx1_16lane[] = {
 	{ 0xc9079024, 0x00000000 }, /* lvds_config2 */
 	{ 0xc9079028, 0x00000000 }, /* lvds_config3 */
 
-	{ 0x00000002, 0x00000001 }, /* READ_START */
-	{ 0xc9079094, 0x00000000 }, /* vx1_lane_sel0 (preserved) */
-	{ 0xc9079098, 0x00000000 }, /* vx1_lane_sel1 (preserved) */
-	{ 0xc907909c, 0x00000000 }, /* vx1_lane_sel2 (preserved) */
-	{ 0xc90790a0, 0x00000000 }, /* vx1_lane_sel3 (preserved) */
-	{ 0xc90790a4, 0x00000000 }, /* vx1_lane_sel4 (preserved) */
-	{ 0xc90790a8, 0x00000000 }, /* vx1_lane_sel5 (preserved) */
-	{ 0x00000002, 0x00000000 }, /* CHECK_END */
+	{ 0xc9079094, 0x00000000 }, /* vx1_lane_sel0 */
+	{ 0xc9079098, 0x00010203 }, /* vx1_lane_sel1 */
+	{ 0xc907909c, 0x04050607 }, /* vx1_lane_sel2 */
+	{ 0xc90790a0, 0x08090a0b }, /* vx1_lane_sel3 */
+	{ 0xc90790a4, 0x0c0d0e0f }, /* vx1_lane_sel4 */
+	{ 0xc90790a8, 0x00000000 }, /* vx1_lane_sel5 */
 
 	{ 0xc90701dc, 0x00000003 }, /* init test */
 
@@ -92,15 +87,12 @@ static const struct lg1314_ovi_reg lg1314_ovi_4k120_vx1_16lane[] = {
 	/* CTOP : C4TX */
 	{ 0xc930a008, 0x00000016 }, /* sel_fin=1 */
 
-	{ 0x00000002, 0x00000001 }, /* READ_START */
-	{ 0xc930a00c, 0x00000000 }, /* itune (preserved) */
-	{ 0xc930a010, 0x00000000 }, /* itune (preserved) */
-	{ 0xc930a014, 0x00000000 }, /* itune (preserved) */
-	{ 0xc930a018, 0x00000000 }, /* flip_en (preserved) */
-	{ 0xc930a01c, 0x00000000 }, /* pemp (preserved) */
-	{ 0xc930a020, 0x00000000 }, /* pemp (preserved) */
-	{ 0xc930a024, 0x00000000 }, /* pemp (preserved) */
-	{ 0x00000002, 0x00000000 }, /* CHECK_END */
+	{ 0xc930a00c, 0x2db6d000 }, /* itune */
+	{ 0xc930a010, 0x2db6db6d }, /* itune */
+	{ 0xc930a014, 0x00000000 }, /* itune */
+	{ 0xc930a01c, 0x09249000 }, /* pemp */
+	{ 0xc930a020, 0x09249249 }, /* pemp */
+	{ 0xc930a024, 0x00000000 }, /* pemp */
 
 	{ 0xc930a02c, 0x000ffff0 }, /* link_en=1 (4-19) */
 	{ 0xc930a030, 0x0000088a }, /* lp_en=0 */
@@ -115,6 +107,39 @@ static const struct lg1314_ovi_reg lg1314_ovi_4k120_vx1_16lane[] = {
 	{ 0x00000001, 0x000003e8 }, /* WAIT 1000 us */
 
 	{ 0xc930a0a0, 0x0000380d }, /* link_rstn=1 */
+
+	{ 0xc930a0a8, 0x000ffff0 }, /* channel power */
+	{ 0xc930a808, 0x00000000 }, /* resets released */
+};
+
+/* DE output setup lxboot applies before the OVI table. */
+static const struct lg1314_ovi_reg lg1314_de_disp_init[] = {
+	{ 0xc900b020, 0x00080048 },
+	{ 0xc900b024, 0x000a0870 },
+	{ 0xc900b028, 0x00580094 },
+	{ 0xc900b02c, 0x002c0780 },
+	{ 0xc900b030, 0x00000058 },
+	{ 0xc900b034, 0x801a8306 },
+	{ 0xc900b03c, 0x0001a000 },
+	{ 0xc900b0b0, 0x01200000 },
+	{ 0xc900b0f8, 0x00000000 },
+	{ 0xc900c4f0, 0x81000000 },
+	{ 0xc900c4f4, 0x00000000 },
+	{ 0xc900c4fc, 0x00108010 },
+	{ 0xc900c500, 0x00108010 },
+	{ 0xc900c520, 0x81000000 },
+	{ 0xc900c570, 0x00000000 },
+	{ 0xc900c5a0, 0x00000000 },
+	{ 0xc90111f0, 0x30000000 },
+	{ 0xc90111f8, 0x00000000 },
+	{ 0xc90111fc, 0x00000000 },
+	{ 0xc9011224, 0x80008000 },
+	{ 0xc9011228, 0x00000000 },
+	{ 0xc90116f0, 0x30000000 },
+	{ 0xc90116f8, 0x00000000 },
+	{ 0xc90116fc, 0x00000000 },
+	{ 0xc9011724, 0x80008000 },
+	{ 0xc9011728, 0x00000000 },
 };
 
 #endif /* _LG1314_OVI_TBL_H_ */

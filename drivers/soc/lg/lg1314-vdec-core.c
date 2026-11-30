@@ -26,6 +26,7 @@
 #include <linux/genalloc.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/list.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -68,6 +69,7 @@ static struct lg1314_vdec *vdec_instance;
 #define RC_INTR_EN		0x30
 #define RC_INTR_STATUS		0x34
 #define RC_INTR_CLEAR		0x38
+#define RC_I_INTR_EN		0x40
 #define RC_TO_INTERNAL		0x3c	/* write to signal the coprocessor */
 #define RC_PARAM_100		0x100	/* cleared */
 #define RC_BOOTPARAM_PTR	0x104	/* copro address of the Xtensa bootparams */
@@ -136,6 +138,8 @@ static struct lg1314_vdec *vdec_instance;
 #define IPC_UART_TX_TAIL	0x74
 #define IPC_UART_RX_HEAD	0x78
 #define IPC_UART_RX_TAIL	0x7c
+#define IPC_RESUME_ADDR		0x80	/* where the parked firmware continues */
+#define VDEC_SUSPEND_TIMEOUT_US	USEC_PER_SEC
 
 /* IPC area layout: a small queue area, then a 1 MiB argument area. */
 #define VDEC_QUEUE_OFF		0x0
@@ -290,6 +294,10 @@ struct lg1314_vdec {
 	bool			rx_running;
 
 	bool			ready;		/* firmware up, interfaces registered */
+
+	u32			pm_rc[6];	/* windows and IRQ enables across STR */
+	u32			pm_ipc[VDEC_MCU_IPC_SIZE / 4];
+	bool			parked;
 };
 
 /* ---- doorbell ---- */
@@ -1770,12 +1778,75 @@ static const struct of_device_id lg1314_vdec_of_match[] = {
 };
 MODULE_DEVICE_TABLE(of, lg1314_vdec_of_match);
 
+/*
+ * The firmware parks itself on IPC_VDEC_TYPE_SUSPEND and posts its resume
+ * address; the mailbox and window registers don't survive STR.
+ */
+static const u32 vdec_pm_rc_regs[] = {
+	RC_SROM_OFFSET, RC_SRAM_OFFSET_0, RC_SRAM_OFFSET_1, RC_SRAM_OFFSET_2,
+	RC_INTR_EN, RC_I_INTR_EN,
+};
+
+static int lg1314_vdec_suspend_noirq(struct device *dev)
+{
+	struct lg1314_vdec *v = dev_get_drvdata(dev);
+	u32 addr;
+	int i, ret;
+
+	v->parked = false;
+	if (!readl(v->ipc + IPC_READY_FLAG))
+		return 0;
+
+	writel(0, v->ipc + IPC_RESUME_ADDR);
+	ret = vdec_msg_send(v, IPC_VDEC_TYPE_SUSPEND, 0, 0, 0, NULL);
+	if (ret)
+		return ret;
+	ret = readl_poll_timeout(v->ipc + IPC_RESUME_ADDR, addr, addr,
+				 1000, VDEC_SUSPEND_TIMEOUT_US);
+	if (ret) {
+		dev_err(dev, "coprocessor did not suspend\n");
+		return ret;
+	}
+
+	memcpy_fromio(v->pm_ipc, v->ipc, sizeof(v->pm_ipc));
+	for (i = 0; i < ARRAY_SIZE(vdec_pm_rc_regs); i++)
+		v->pm_rc[i] = readl(v->rc + vdec_pm_rc_regs[i]);
+	v->parked = true;
+	return 0;
+}
+
+static int lg1314_vdec_resume_noirq(struct device *dev)
+{
+	struct lg1314_vdec *v = dev_get_drvdata(dev);
+	int i;
+
+	if (!v->parked)
+		return 0;
+	v->parked = false;
+
+	writel(PROC_CTRL_RESET | PROC_CTRL_HALT, v->rc + RC_PROC_CTRL);
+	memcpy_toio(v->ipc, v->pm_ipc, sizeof(v->pm_ipc));
+	for (i = 0; i < ARRAY_SIZE(vdec_pm_rc_regs); i++)
+		writel(v->pm_rc[i], v->rc + vdec_pm_rc_regs[i]);
+
+	writel(PROC_CTRL_HALT, v->rc + RC_PROC_CTRL);
+	writel(PROC_CTRL_HALT | PROC_CTRL_DEBUG, v->rc + RC_PROC_CTRL);
+	writel(PROC_CTRL_DEBUG, v->rc + RC_PROC_CTRL);
+	return 0;
+}
+
+static const struct dev_pm_ops lg1314_vdec_pm_ops = {
+	NOIRQ_SYSTEM_SLEEP_PM_OPS(lg1314_vdec_suspend_noirq,
+				  lg1314_vdec_resume_noirq)
+};
+
 static struct platform_driver lg1314_vdec_driver = {
 	.probe = lg1314_vdec_probe,
 	.remove = lg1314_vdec_remove,
 	.driver = {
 		.name = "lg1314-vdec",
 		.of_match_table = lg1314_vdec_of_match,
+		.pm = pm_sleep_ptr(&lg1314_vdec_pm_ops),
 	},
 };
 module_platform_driver(lg1314_vdec_driver);

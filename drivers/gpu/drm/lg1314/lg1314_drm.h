@@ -57,6 +57,7 @@ enum lg1314_region {
 	LG1314_REG_IMX,		/* 0xc9014000 : DE input mux / sync pulses    */
 	LG1314_REG_PE_HDR,	/* 0xc9005800 : PE HDR block, window 0        */
 	LG1314_REG_PE_ND,	/* 0xc9003000 : PE noise reduction, windows 0/1 */
+	LG1314_REG_DE_OUT,	/* 0xc900b000 : DE output                     */
 	LG1314_REG_COUNT
 };
 
@@ -82,6 +83,10 @@ struct lg1314_mmio {
 #define OSD_BITMAP_ONLY			BIT(6)		/* osd_bitmap_only_mode_en */
 #define OSD_SYNC_EN			BIT(0)
 #define OSD_HDR_READY			BIT(29)		/* osd_hdr_ready_flag */
+#define OSD_HDR_READY_EN		BIT(28)		/* osd_hdr_ready_flag_en */
+#define OSD_HDR_SRC_REG			BIT(4)		/* osd_hdr_src_sel: 0 DDR, 1 registers */
+#define OSD_V_REVERSE			BIT(8)
+#define OSD_MANUAL_DLR			GENMASK(19, 18)	/* MIF feeder order, 2: left to right */
 #define OSD_BASE_ADDR			0x04
 #define OSD_CTRL_SWAP			0x08
 #define OSD_CTRL_PDEC			0x0c
@@ -92,6 +97,14 @@ struct lg1314_mmio {
  * register dump), which match the GPL FBDEV_M19_CMN_SetupFBC/WriteFBCHdrRegs.
  * Linear values are what lxboot leaves and the GPL raw-mode defaults.
  */
+#define OSD_TOP_PIC_INIT		0x00
+#define OSD_PIC_INIT_ALL		0x00ff0000
+#define OSD_TOP_CTRL_AUTO_INIT		0x08
+#define OSD_AUTO_INIT_BLEND		0x55555555	/* pulse sources for the blend path */
+#define OSD_TOP_CTRL_INTR_PULSE		0x0c
+#define OSD_INTR_PULSE_VAL		0xca876420
+#define OSD_TOP_CTRL_SPATH		0x24
+#define OSD_SPATH_VAL			0x00000d80
 #define OSD_TOP_CTRL_DPATH		0x20
 #define OSD_DPATH_AFBC_EN		BIT(20)		/* osd0_afbc_en */
 #define OSD_TOP_AUTO_INIT_AFBC		0x38
@@ -206,14 +219,15 @@ struct lg1314_mmio {
 #define OSD_VSP_SATURATION		GENMASK(15, 8)
 #define OSD_VSP_OFFSET			GENMASK(25, 16)
 
-/* OVI bring-up registers (preserved values are read back from lxboot state). */
+/* OVI bring-up registers */
 #define LG1314_OVI_DPE_PATH_REG		0xc902001c
 #define LG1314_OVI_DISP_PLL_REG		0xc9c10438
 #define LG1314_OVI_SS_REG1		0xc930a084
 #define LG1314_OVI_SS_REG2		0xc930a088
+#define LG1314_OVI_SS_REG3		0xc930a08c
+#define LG1314_OVI_CTOP_C418_REG	0xc930c418
 #define LG1314_OVI_CLKGATE_REG		0xc930a800	/* crg_dpe00 */
 #define LG1314_OVI_CHPOWER_REG		0xc930a0a8	/* ctop_dpe_r42 */
-#define LG1314_OVI_CHPOWER_OFF_MASK	0xff000000
 #define LG1314_OVI_RESET_REL_REG	0xc930a808	/* crg_dpe02 */
 
 /* DE firmware IPC block. */
@@ -349,6 +363,9 @@ struct lg1314_drm {
 
 	/* panel power sequencing */
 	struct i2c_client		*micom;
+	struct gpio_desc		*tcon_i2c_en;
+	u32				swing_otp[5];	/* fuses 0x98..0xa8, for the VX1 swing */
+	bool				swing_trim;
 
 	/* DE firmware image, and the memory layout handed to it. */
 	phys_addr_t			de_fw_phys;
@@ -368,6 +385,7 @@ struct lg1314_drm {
 	} de_mem;
 
 	bool				de_fw_loaded;
+	bool				keep_vcc;	/* power-off/suspend: Vcc left to the MICOM */
 
 	struct lg1314_video		video;
 	u32				video_mem_start;	/* pictures the DE */
@@ -470,8 +488,6 @@ struct lg1314_drm {
 		struct lg1314_hdmirx_signal sig;
 	} input;
 
-	/* channel-power register value preserved from lxboot at probe */
-	u32				chpower_save;
 	bool				enabled;
 };
 
@@ -490,6 +506,7 @@ void lg1314_wr(struct lg1314_drm *lg, u32 phys, u32 val);
 u32  lg1314_rd(struct lg1314_drm *lg, u32 phys);
 
 /* subsystem entry points */
+int  lg1314_ovi_init(struct lg1314_drm *lg);
 int  lg1314_ovi_enable(struct lg1314_drm *lg);
 void lg1314_ovi_disable(struct lg1314_drm *lg);
 int  lg1314_de_load_fw(struct lg1314_drm *lg);
@@ -498,8 +515,10 @@ int  lg1314_de_query(struct lg1314_drm *lg, u32 cmd, void *out, size_t len);
 int  lg1314_de_wait_ready(struct lg1314_drm *lg);
 int  lg1314_de_frame_lock(struct lg1314_drm *lg, unsigned int panel_hz);
 void lg1314_de_debugfs_init(struct lg1314_drm *lg);
+void lg1314_ovi_debugfs_init(struct lg1314_drm *lg);
 int  lg1314_video_init(struct lg1314_drm *lg);
 void lg1314_video_fini(struct lg1314_drm *lg);
+void lg1314_video_crtc_enabled(struct lg1314_drm *lg);
 void lg1314_video_debugfs_init(struct lg1314_drm *lg);
 void lg1314_video_set_tick(struct lg1314_drm *lg, unsigned int tick_mhz);
 int  lg1314_video_de_blank(struct lg1314_drm *lg, bool blank);
@@ -514,6 +533,9 @@ struct lg1314_hdmirx *lg1314_input_rx(struct lg1314_drm *lg);
 unsigned int lg1314_panel_hz(unsigned int refresh_mhz);
 int  lg1314_panel_vcc(struct lg1314_drm *lg, bool on);
 int  lg1314_panel_evdd(struct lg1314_drm *lg, bool on);
+bool lg1314_panel_evdd_is_on(struct lg1314_drm *lg);
+/* B9 OLED power-off/suspend sequence (tvservice panel DB): TxData off -> Vcc */
+#define LG1314_DATA_TO_PANEL_POW_OFF	30
 void lg1314_osd_init(struct lg1314_drm *lg);
 void lg1314_osd_enable(struct lg1314_drm *lg, bool on);
 void lg1314_osd_layer(struct lg1314_drm *lg, bool on);
@@ -527,6 +549,7 @@ void lg1314_osd_detach(struct lg1314_drm *lg);
 /* lg1314_cursor.c */
 int lg1314_cursor_init(struct lg1314_drm *lg);
 void lg1314_cursor_hw_init(struct lg1314_drm *lg);
+void lg1314_osd_layer_init(struct lg1314_drm *lg, u32 ctrl_base);
 void lg1314_cursor_show(struct lg1314_drm *lg, struct drm_plane_state *ps);
 void lg1314_cursor_hide(struct lg1314_drm *lg);
 

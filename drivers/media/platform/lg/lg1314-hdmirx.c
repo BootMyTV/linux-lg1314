@@ -29,6 +29,7 @@
 #include <linux/of_platform.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
 #include <linux/unaligned.h>
 #include <linux/workqueue.h>
 
@@ -1731,6 +1732,63 @@ static const struct attribute_group hdmirx_attr_group = {
 	.attrs = hdmirx_attrs,
 };
 
+/* HDMI20_Open */
+static void hdmirx_hw_init(struct lg1314_hdmirx *rx)
+{
+	int i;
+
+	writel(readl(rx->ddc) | DDC_GPIO_OFF, rx->ddc);
+	writel(readl(rx->gate) | HDCP22_GATE_OFF, rx->gate);
+	writel(6, rx->aled + ALED_I2C_CLK_SEL);
+	for (i = 0; i < HDMIRX_PORTS; i++) {
+		struct hdmirx_port *p = &rx->port[i];
+
+		mutex_lock(&p->lock);
+		hdmirx_top_init(p);
+		hdmirx_ctrl_init(p);
+		hdmirx_set_hpd(p, false);
+		if (p->edid_blocks)
+			hdmirx_write_edid(p);
+		else
+			memset_io(p->top + TOP_EDID, 0, TOP_EDID_SIZE);
+		mutex_unlock(&p->lock);
+	}
+}
+
+/* Suspend-to-RAM resets the whole receiver, EDID SRAM included. */
+static int hdmirx_suspend(struct device *dev)
+{
+	struct lg1314_hdmirx *rx = dev_get_drvdata(dev);
+	int i;
+
+	cancel_delayed_work_sync(&rx->poll);
+	for (i = 0; i < HDMIRX_PORTS; i++) {
+		struct hdmirx_port *p = &rx->port[i];
+
+		mutex_lock(&p->lock);
+		hdmirx_set_hpd(p, false);
+		hdmirx_phy_power(p, false);
+		p->cable = false;
+		p->phy_up = false;
+		p->locked = false;
+		mutex_unlock(&p->lock);
+	}
+	gpiod_set_value_cansleep(rx->isol, 0);
+	rx->started = false;
+	return 0;
+}
+
+static int hdmirx_resume(struct device *dev)
+{
+	struct lg1314_hdmirx *rx = dev_get_drvdata(dev);
+
+	hdmirx_hw_init(rx);
+	schedule_delayed_work(&rx->poll, msecs_to_jiffies(HDMIRX_HPD_LOW_MS));
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(hdmirx_pm_ops, hdmirx_suspend, hdmirx_resume);
+
 static int hdmirx_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -1806,16 +1864,7 @@ static int hdmirx_probe(struct platform_device *pdev)
 		}
 	}
 
-	/* HDMI20_Open: DDC pins, HDCP 2.2 gating, ALED I2C clock, per-port top */
-	writel(readl(rx->ddc) | DDC_GPIO_OFF, rx->ddc);
-	writel(readl(rx->gate) | HDCP22_GATE_OFF, rx->gate);
-	writel(6, rx->aled + ALED_I2C_CLK_SEL);
-	for (i = 0; i < HDMIRX_PORTS; i++) {
-		hdmirx_top_init(&rx->port[i]);
-		hdmirx_ctrl_init(&rx->port[i]);
-		hdmirx_set_hpd(&rx->port[i], false);
-		memset_io(rx->port[i].top + TOP_EDID, 0, TOP_EDID_SIZE);
-	}
+	hdmirx_hw_init(rx);
 
 	ret = v4l2_device_register(dev, &rx->v4l2);
 	if (ret)
@@ -1882,6 +1931,7 @@ static struct platform_driver hdmirx_driver = {
 	.driver = {
 		.name = "lg1314-hdmirx",
 		.of_match_table = hdmirx_of_match,
+		.pm = pm_sleep_ptr(&hdmirx_pm_ops),
 	},
 };
 module_platform_driver(hdmirx_driver);

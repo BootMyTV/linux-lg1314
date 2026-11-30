@@ -25,6 +25,8 @@
 #include <linux/of.h>
 #include <linux/of_reserved_mem.h>
 #include <linux/platform_device.h>
+#include <linux/pm.h>
+#include <linux/suspend.h>
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
@@ -669,6 +671,163 @@ static int adsp_status_show(struct seq_file *s, void *unused)
 }
 DEFINE_SHOW_ATTRIBUTE(adsp_status);
 
+static int adsp_start(struct lg1314_adsp *adsp)
+{
+	int ret;
+
+	adsp->rt_group = devres_open_group(adsp->dev, NULL, GFP_KERNEL);
+	if (!adsp->rt_group)
+		return -ENOMEM;
+	ret = adsp_boot(adsp);
+	if (!ret)
+		ret = adsp_pcm_init(adsp);
+	if (ret)
+		dev_err(adsp->dev, "DSP boot or speaker setup failed: %d\n", ret);
+	else
+		adsp_hdmi_init(adsp);
+	devres_close_group(adsp->dev, adsp->rt_group);
+	return ret;
+}
+
+/* The host's view of what runs on the DSPs. */
+static void adsp_forget_dsps(struct lg1314_adsp *adsp)
+{
+	struct adsp_impl *impl, *tmp;
+	int n;
+
+	cancel_delayed_work_sync(&adsp->poll_work);
+	cancel_work_sync(&adsp->rx_work);
+	adsp->dbg_sb = NULL;
+	while (!list_empty(&adsp->shbufs))
+		adsp_shbuf_destroy(list_first_entry(&adsp->shbufs, struct adsp_shbuf, list));
+	mutex_lock(&adsp->impl_lock);
+	for (n = 0; n < ADSP_NUM_DSP; n++) {
+		list_for_each_entry_safe(impl, tmp, &adsp->impls[n], list) {
+			list_del(&impl->list);
+			kfree(impl);
+		}
+		adsp->proc_name[n][0] = 0;
+	}
+	mutex_unlock(&adsp->impl_lock);
+}
+
+/* Host side only: the DSPs are already gone. */
+static void adsp_stop(struct lg1314_adsp *adsp)
+{
+	WRITE_ONCE(adsp->running, false);
+	adsp_hdmi_exit(adsp);
+	adsp_pcm_exit(adsp);
+	adsp_forget_dsps(adsp);
+	if (adsp->rt_group) {
+		devres_release_group(adsp->dev, adsp->rt_group);
+		adsp->rt_group = NULL;
+	}
+}
+
+/*
+ * Suspend-to-RAM resets the audio block, shared map included. In .resume, not
+ * after thaw: the amplifiers resume with the cards, and pop if the I2S clocks
+ * aren't running yet.
+ */
+static void adsp_restart(struct lg1314_adsp *adsp)
+{
+	int n, ret;
+
+	dev_info(adsp->dev, "restarting DSPs\n");
+	WRITE_ONCE(adsp->running, false);
+	adsp_pcm_lost(adsp);
+	adsp_forget_dsps(adsp);
+	for (n = 0; n < ADSP_NUM_DSP; n++)
+		enable_irq(adsp->irq[n]);
+	ret = adsp_boot(adsp);
+	if (!ret)
+		ret = adsp_pcm_rebuild(adsp);
+	if (ret)
+		dev_err(adsp->dev, "DSP restart failed: %d\n", ret);
+	else
+		adsp_hdmi_restart(adsp);
+}
+
+/* Re-adds the cards: not from .resume. */
+static void adsp_restart_work(struct work_struct *work)
+{
+	struct lg1314_adsp *adsp = container_of(work, struct lg1314_adsp, restart_work);
+	int n;
+
+	dev_info(adsp->dev, "restarting DSPs\n");
+	adsp_stop(adsp);
+	for (n = 0; n < ADSP_NUM_DSP; n++)
+		enable_irq(adsp->irq[n]);
+	adsp_start(adsp);
+}
+
+static int adsp_pm_notify(struct notifier_block *nb, unsigned long action, void *data)
+{
+	struct lg1314_adsp *adsp = container_of(nb, struct lg1314_adsp, pm_nb);
+
+	switch (action) {
+	case PM_SUSPEND_PREPARE:
+	case PM_HIBERNATION_PREPARE:
+	case PM_RESTORE_PREPARE:
+		flush_work(&adsp->restart_work);
+		break;
+	case PM_POST_SUSPEND:
+	case PM_POST_HIBERNATION:
+	case PM_POST_RESTORE:
+		if (adsp->lost) {
+			adsp->lost = false;
+			schedule_work(&adsp->restart_work);
+		}
+		break;
+	}
+	return NOTIFY_DONE;
+}
+
+static bool adsp_alive(struct lg1314_adsp *adsp)
+{
+	return adsp_rd(adsp, AUD_VER_CHIP) == LG1314_CHIP_REV &&
+	       (adsp_rd(adsp, AUD_SWRESET) & (SWRESET_DSP(0) | SWRESET_DSP(1)));
+}
+
+static int lg1314_adsp_suspend(struct device *dev)
+{
+	struct lg1314_adsp *adsp = dev_get_drvdata(dev);
+	int n;
+
+	adsp->was_running = adsp->running;
+	WRITE_ONCE(adsp->running, false);
+	cancel_delayed_work_sync(&adsp->poll_work);
+	for (n = 0; n < ADSP_NUM_DSP; n++)
+		disable_irq(adsp->irq[n]);
+	cancel_work_sync(&adsp->rx_work);
+	return 0;
+}
+
+static int lg1314_adsp_resume(struct device *dev)
+{
+	struct lg1314_adsp *adsp = dev_get_drvdata(dev);
+	int n;
+
+	if (adsp->rt_group && !adsp_alive(adsp)) {
+		if (adsp->pcm) {
+			adsp_restart(adsp);
+			return 0;
+		}
+		/* IRQs stay off until adsp_restart_work() */
+		adsp->lost = true;
+		return 0;
+	}
+	for (n = 0; n < ADSP_NUM_DSP; n++)
+		enable_irq(adsp->irq[n]);
+	if (adsp->was_running) {
+		WRITE_ONCE(adsp->running, true);
+		schedule_delayed_work(&adsp->poll_work, 0);
+	}
+	return 0;
+}
+
+static DEFINE_SIMPLE_DEV_PM_OPS(lg1314_adsp_pm_ops, lg1314_adsp_suspend, lg1314_adsp_resume);
+
 static int lg1314_adsp_probe(struct platform_device *pdev)
 {
 	struct device *dev = &pdev->dev;
@@ -692,6 +851,7 @@ static int lg1314_adsp_probe(struct platform_device *pdev)
 		INIT_LIST_HEAD(&adsp->impls[n]);
 	INIT_WORK(&adsp->rx_work, adsp_rx_work);
 	INIT_DELAYED_WORK(&adsp->poll_work, adsp_poll_work);
+	INIT_WORK(&adsp->restart_work, adsp_restart_work);
 	platform_set_drvdata(pdev, adsp);
 
 	adsp->aud = devm_platform_ioremap_resource_byname(pdev, "aud");
@@ -736,14 +896,10 @@ static int lg1314_adsp_probe(struct platform_device *pdev)
 	debugfs_create_file("ctl", 0600, adsp->debugfs, adsp, &adsp_ctl_fops);
 	debugfs_create_file("pcm", 0200, adsp->debugfs, adsp, &adsp_pcm_fops);
 
-	ret = adsp_boot(adsp);
-	if (!ret)
-		ret = adsp_pcm_init(adsp);
-	if (ret)
-		dev_err(dev, "DSP boot or speaker setup failed: %d\n", ret);
-	else
-		adsp_hdmi_init(adsp);
 	/* stay bound either way: status and logs remain available */
+	adsp_start(adsp);
+	adsp->pm_nb.notifier_call = adsp_pm_notify;
+	register_pm_notifier(&adsp->pm_nb);
 	return 0;
 }
 
@@ -753,6 +909,8 @@ static void lg1314_adsp_remove(struct platform_device *pdev)
 	struct adsp_impl *impl, *tmp;
 	int n;
 
+	unregister_pm_notifier(&adsp->pm_nb);
+	cancel_work_sync(&adsp->restart_work);
 	adsp_hdmi_exit(adsp);
 	adsp_pcm_exit(adsp);
 	adsp->running = false;
@@ -781,6 +939,7 @@ static struct platform_driver lg1314_adsp_driver = {
 	.driver = {
 		.name = "lg1314-adsp",
 		.of_match_table = lg1314_adsp_of_match,
+		.pm = pm_sleep_ptr(&lg1314_adsp_pm_ops),
 	},
 };
 static struct platform_driver * const lg1314_adsp_drivers[] = {
