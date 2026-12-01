@@ -17,6 +17,7 @@
  */
 
 #include <linux/bitfield.h>
+#include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/firmware.h>
 #include <linux/gpio/consumer.h>
@@ -257,8 +258,8 @@ struct hdmirx_phy_op {
 
 #include "lg1314-hdmirx-phy.h"
 
-/* clocks (kHz): mode detection, TMDS range */
-#define MD_CLK_KHZ		49500
+/* clocks (kHz): mode detection (stock rate as fallback), TMDS range */
+#define MD_CLK_KHZ_DEFAULT	49500
 #define TMDS_CLK_MIN_KHZ	25000
 #define TMDS_CLK_MAX_KHZ	600000
 
@@ -308,6 +309,7 @@ struct hdmirx_port {
 
 struct lg1314_hdmirx {
 	struct device *dev;
+	u32 md_khz;			/* mode-detection clock */
 	void __iomem *aled;
 	void __iomem *aled_port;	/* per-port ALED blocks */
 	void __iomem *ddc;
@@ -882,8 +884,8 @@ static void hdmirx_ctrl_config(struct hdmirx_port *p)
 	ctrl_field(p, RA_HDMI_SYNC_CTRL, VS_POL_ADJ_MODE, POL_ADJ_AUTO);
 	ctrl_field(p, RA_HDMI_SYNC_CTRL, HS_POL_ADJ_MODE, POL_ADJ_AUTO);
 	ctrl_field(p, RA_HDMI_CKM_EVLTM, EVAL_TIME, evaltime);
-	min = TMDS_CLK_MIN_KHZ * evaltime / MD_CLK_KHZ;
-	max = TMDS_CLK_MAX_KHZ * evaltime / MD_CLK_KHZ;
+	min = TMDS_CLK_MIN_KHZ * evaltime / p->rx->md_khz;
+	max = TMDS_CLK_MAX_KHZ * evaltime / p->rx->md_khz;
 	ctrl_field(p, RA_HDMI_CKM_F, CKM_MINFREQ, min);
 	ctrl_field(p, RA_HDMI_CKM_F, CKM_MAXFREQ, max);
 	ctrl_field(p, RA_HDMI_PCB_CTRL, INPUT_SELECT, 0);
@@ -1401,7 +1403,7 @@ static int hdmirx_measure(struct hdmirx_port *p, struct v4l2_dv_timings *t)
 	bt->width = hact;
 	bt->height = vact;
 	bt->interlaced = il ? V4L2_DV_INTERLACED : V4L2_DV_PROGRESSIVE;
-	bt->pixelclock = div_u64((u64)htot * vtot * MD_CLK_KHZ * 1000, vtc);
+	bt->pixelclock = div_u64((u64)htot * vtot * p->rx->md_khz * 1000, vtc);
 	ists = ctrl_rd(p, RA_HDMI_ISTS);
 	if (ists & VS_POL_ADJ_ISTS)
 		bt->polarities |= V4L2_DV_VSYNC_POS_POL;
@@ -1409,7 +1411,7 @@ static int hdmirx_measure(struct hdmirx_port *p, struct v4l2_dv_timings *t)
 		bt->polarities |= V4L2_DV_HSYNC_POS_POL;
 	/* HOFS = hsync + back porch; the sync widths are measured in md_clk cycles */
 	hsync = DIV_ROUND_CLOSEST_ULL((u64)FIELD_GET(HS_CLK, ctrl_rd(p, RA_MD_HT0)) *
-				      bt->pixelclock, MD_CLK_KHZ * 1000);
+				      bt->pixelclock, p->rx->md_khz * 1000);
 	hsync = min(hsync, hofs);
 	bt->hsync = hsync;
 	bt->hbackporch = hofs - hsync;
@@ -1794,6 +1796,7 @@ static int hdmirx_probe(struct platform_device *pdev)
 	struct device *dev = &pdev->dev;
 	struct device_node *np;
 	struct lg1314_hdmirx *rx;
+	struct clk *clk;
 	char name[8];
 	int i, ret;
 
@@ -1802,6 +1805,11 @@ static int hdmirx_probe(struct platform_device *pdev)
 		return -ENOMEM;
 	rx->dev = dev;
 	BLOCKING_INIT_NOTIFIER_HEAD(&rx->notifier);
+
+	clk = devm_clk_get_optional_enabled(dev, NULL);
+	if (IS_ERR(clk))
+		return PTR_ERR(clk);
+	rx->md_khz = clk ? clk_get_rate(clk) / 1000 : MD_CLK_KHZ_DEFAULT;
 
 	rx->aled_port = devm_platform_ioremap_resource_byname(pdev, "aled-ports");
 	if (IS_ERR(rx->aled_port))

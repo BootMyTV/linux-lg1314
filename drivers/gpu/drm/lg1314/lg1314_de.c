@@ -171,14 +171,19 @@ out:
 #define DE_MBOX_TIMEOUT_US	200000
 
 #define DE_MBOX_KICK_US		20000
+#define DE_QUERY_TIMEOUT_US	2000000	/* some requests (a capture) take a while to answer */
 
-static int de_mbox_wait(struct lg1314_drm *lg, u32 off, bool full)
+static int de_mbox_wait_us(struct lg1314_drm *lg, u32 off, bool full, u32 timeout_us)
 {
 	void __iomem *mbox = lg->mmio[LG1314_REG_DE_IPC].virt + off;
 	u32 v;
 
-	return readl_poll_timeout(mbox, v, !!(v & 0xff) == full, 100,
-				  DE_MBOX_TIMEOUT_US);
+	return readl_poll_timeout(mbox, v, !!(v & 0xff) == full, 100, timeout_us);
+}
+
+static int de_mbox_wait(struct lg1314_drm *lg, u32 off, bool full)
+{
+	return de_mbox_wait_us(lg, off, full, DE_MBOX_TIMEOUT_US);
 }
 
 /*
@@ -262,8 +267,9 @@ int lg1314_de_cmd(struct lg1314_drm *lg, u32 cmd, const void *data, size_t len)
 	return ret;
 }
 
-/* Send a parameterless request and read back its reply (single chunk). */
-int lg1314_de_query(struct lg1314_drm *lg, u32 cmd, void *out, size_t len)
+/* Send a request (with optional data) and read back its reply (single chunk). */
+int lg1314_de_query(struct lg1314_drm *lg, u32 cmd, const void *in, size_t in_len,
+		    void *out, size_t len)
 {
 	void __iomem *rx = lg->mmio[LG1314_REG_DE_IPC].virt + DE_IPC_MBOX_RX;
 	size_t got;
@@ -271,9 +277,9 @@ int lg1314_de_query(struct lg1314_drm *lg, u32 cmd, void *out, size_t len)
 
 	mutex_lock(&lg->de_lock);
 	writel(0, rx);
-	ret = de_send(lg, cmd, NULL, 0);
+	ret = de_send(lg, cmd, in, in_len);
 	if (!ret)
-		ret = de_mbox_wait(lg, DE_IPC_MBOX_RX, true);
+		ret = de_mbox_wait_us(lg, DE_IPC_MBOX_RX, true, DE_QUERY_TIMEOUT_US);
 	if (!ret) {
 		size_t i;
 
@@ -316,7 +322,7 @@ int lg1314_de_wait_ready(struct lg1314_drm *lg)
 	ret = readl_poll_timeout(tx, v, !(v & 0xff), 1000, DE_FW_READY_TIMEOUT_US);
 	/* Then until it answers a request. */
 	for (tries = 0; !ret && tries < 10; tries++) {
-		ret = lg1314_de_query(lg, DE_CMD_GET_FW_INFO, &info, sizeof(info));
+		ret = lg1314_de_query(lg, DE_CMD_GET_FW_INFO, NULL, 0, &info, sizeof(info));
 		if (ret == sizeof(info)) {
 			dev_info(lg->dev, "DE firmware %u (%04u-%02u-%02u) running\n",
 				 info.version, info.year, info.month, info.day);
@@ -388,7 +394,7 @@ static ssize_t de_cmd_write(struct file *file, const char __user *ubuf,
 		return -EINVAL;
 
 	if (query) {
-		ret = lg1314_de_query(lg, words[0], de_dbg_reply,
+		ret = lg1314_de_query(lg, words[0], &words[1], (n - 1) * 4, de_dbg_reply,
 				      sizeof(de_dbg_reply));
 		de_dbg_reply_len = ret < 0 ? 0 : ret;
 	} else {

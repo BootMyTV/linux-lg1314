@@ -766,6 +766,16 @@ static int lg1314_init_mode_config(struct lg1314_drm *lg)
 	ret = lg1314_input_init(lg);
 	if (ret)
 		return ret;
+	/* the capture devices are extras: the display comes up without them */
+	ret = lg1314_gcp_init(lg);
+	if (ret)
+		dev_warn(lg->dev, "no GCP capture device: %d\n", ret);
+	ret = lg1314_vtm_init(lg);
+	if (ret)
+		dev_warn(lg->dev, "no VTM capture device: %d\n", ret);
+	ret = lg1314_cap_init(lg);
+	if (ret)
+		dev_warn(lg->dev, "no input capture device: %d\n", ret);
 
 	ret = drm_vblank_init(drm, 1);
 	if (ret)
@@ -1019,6 +1029,9 @@ static int lg1314_probe(struct platform_device *pdev)
 	return 0;
 
 err_video:
+	lg1314_cap_fini(lg);
+	lg1314_vtm_fini(lg);
+	lg1314_gcp_fini(lg);
 	lg1314_input_fini(lg);
 	lg1314_video_fini(lg);
 err_micom:
@@ -1038,6 +1051,9 @@ static void lg1314_remove(struct platform_device *pdev)
 	/* the timing controller while the panel is still powered */
 	lg1314_hdr_fini(lg);
 	drm_atomic_helper_shutdown(&lg->drm);
+	lg1314_cap_fini(lg);
+	lg1314_vtm_fini(lg);
+	lg1314_gcp_fini(lg);
 	lg1314_input_fini(lg);
 	lg1314_video_fini(lg);
 	if (lg->hdr.tcon)

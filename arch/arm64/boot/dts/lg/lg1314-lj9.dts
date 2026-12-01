@@ -229,6 +229,15 @@
 		interrupts = <GIC_SPI 120 IRQ_TYPE_LEVEL_HIGH>;
 	};
 
+	venc: video-codec@c9b06000 {
+		compatible = "lge,lg1314-venc";
+		/* the H1, LG's wrapper, the decoder block's CPU interrupt enable/status */
+		reg = <0xc9b06000 0x600>, <0xc9b06700 0x100>, <0xc9b015d4 0x8>;
+		reg-names = "h1", "wrapper", "intr";
+		interrupts = <GIC_SPI 121 IRQ_TYPE_LEVEL_HIGH>;
+		memory-region = <&gfx_surface>;
+	};
+
 	adsp: audio-dsp@c9a00000 {
 		compatible = "lge,lg1314-adsp";
 		/*

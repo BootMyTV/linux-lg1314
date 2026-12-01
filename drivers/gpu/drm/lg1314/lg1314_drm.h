@@ -394,6 +394,10 @@ struct lg1314_drm {
 	/* DE firmware command mailbox */
 	struct mutex			de_lock;
 
+	struct lg1314_gcp		*gcp;	/* video capture devices */
+	struct lg1314_vtm		*vtm;
+	struct lg1314_cap		*cap;
+
 	/* HDR10 (lg1314_hdr.c) */
 	struct {
 		const struct lg1314_hdr_fw *fw;	/* NULL: no HDR10 */
@@ -511,7 +515,8 @@ int  lg1314_ovi_enable(struct lg1314_drm *lg);
 void lg1314_ovi_disable(struct lg1314_drm *lg);
 int  lg1314_de_load_fw(struct lg1314_drm *lg);
 int  lg1314_de_cmd(struct lg1314_drm *lg, u32 cmd, const void *data, size_t len);
-int  lg1314_de_query(struct lg1314_drm *lg, u32 cmd, void *out, size_t len);
+int  lg1314_de_query(struct lg1314_drm *lg, u32 cmd, const void *in, size_t in_len,
+		     void *out, size_t len);
 int  lg1314_de_wait_ready(struct lg1314_drm *lg);
 int  lg1314_de_frame_lock(struct lg1314_drm *lg, unsigned int panel_hz);
 void lg1314_de_debugfs_init(struct lg1314_drm *lg);
@@ -527,6 +532,22 @@ int  lg1314_video_de_source(struct lg1314_drm *lg, int type, u32 port,
 void lg1314_video_de_release(struct lg1314_drm *lg);
 int  lg1314_input_init(struct lg1314_drm *lg);
 void lg1314_input_fini(struct lg1314_drm *lg);
+int  lg1314_gcp_init(struct lg1314_drm *lg);
+void lg1314_gcp_fini(struct lg1314_drm *lg);
+int  lg1314_vtm_init(struct lg1314_drm *lg);
+void lg1314_vtm_fini(struct lg1314_drm *lg);
+int  lg1314_cap_init(struct lg1314_drm *lg);
+void lg1314_cap_fini(struct lg1314_drm *lg);
+
+/* A DE firmware capture ring, for lg1314_capbuf_mem_ops (lg1314_capbuf.c). */
+#define LG1314_CAPBUF_MAX	5
+struct lg1314_capbuf {
+	unsigned int		nbufs;
+	size_t			y_size, c_size;
+	phys_addr_t		y[LG1314_CAPBUF_MAX], c[LG1314_CAPBUF_MAX];
+};
+struct vb2_mem_ops;
+extern const struct vb2_mem_ops lg1314_capbuf_mem_ops;
 void lg1314_input_set(struct lg1314_drm *lg, unsigned int connector);
 bool lg1314_input_owns_rate(struct lg1314_drm *lg);
 struct lg1314_hdmirx *lg1314_input_rx(struct lg1314_drm *lg);

@@ -140,9 +140,10 @@
 		clkc: clock-controller@c9c60634 {
 			compatible = "lge,lg1314-clk";
 			/* CPU PLL ctrl, CPU PLL switch, GPU PLL ctrl (CTOP_DPE),
-			 * GPU clk-sel mux */
+			 * GPU clk-sel mux, core PLL ctrl (CTOP_GFX) */
 			reg = <0xc9c60634 0x0c>, <0xc9230004 0x04>,
-			      <0xc930a0d8 0x0c>, <0xc9c10464 0x04>;
+			      <0xc930a0d8 0x0c>, <0xc9c10464 0x04>,
+			      <0xc9c10424 0x0c>;
 			clocks = <&xtal>;
 			clock-names = "xtal";
 			fix = <0x10000000 0x00 0x400000>;
@@ -152,10 +153,19 @@
 		busclk: busclk {
 			compatible = "fixed-factor-clock";
 			#clock-cells = <0>;
-			clocks = <&xtal>;
-			clock-mult = <33>;
-			clock-div = <4>;
+			clocks = <&clkc LG1314_CLK_COREPLL>;
+			clock-mult = <1>;
+			clock-div = <8>;
 			clock-output-names = "busclk";
+		};
+
+		hdmirx_mdclk: hdmirx-mdclk {
+			compatible = "fixed-factor-clock";
+			#clock-cells = <0>;
+			clocks = <&clkc LG1314_CLK_COREPLL>;
+			clock-mult = <1>;
+			clock-div = <32>;
+			clock-output-names = "hdmirx_mdclk";
 		};
 
 	};
@@ -439,6 +449,7 @@
 			reg-names = "top0", "ctrl0", "top1", "ctrl1",
 				    "top2", "ctrl2", "top3", "ctrl3",
 				    "aled", "ddc", "gate", "aled-ports";
+			clocks = <&hdmirx_mdclk>;
 			interrupts = <GIC_SPI 74 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 75 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 77 IRQ_TYPE_LEVEL_HIGH>,

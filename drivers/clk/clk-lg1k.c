@@ -22,8 +22,13 @@
  * gating, reset and rate programming are deferred to a dedicated GPU power
  * sequence rather than hidden behind clk enable/set_rate.
  *
- * The remaining SoC clocks (xtal, bus clock) are plain fixed / fixed-factor
- * clocks and stay as independent DT nodes.
+ *	xtal ──▶ corepll (PLL) ──▶ core (÷4: bus fabric, video encoder)
+ *	                        └──▶ bus clock (÷8: APB peripherals, a DT node)
+ *
+ * corepll (reg[4], unscrambled) is set once, at boot, from lg1314_core_mhz=
+ * (the core clock in MHz; the boot loader leaves 396). Raising it overclocks
+ * everything on the core and bus clocks; drivers on the bus clock see the new
+ * rate through the clock framework. Otherwise it is read-only.
  */
 
 #include <linux/bitfield.h>
@@ -318,6 +323,103 @@ err:
 	return ERR_PTR(ret);
 }
 
+static unsigned int lg1k_core_mhz __initdata;
+
+static int __init lg1k_core_mhz_param(char *arg)
+{
+	return kstrtouint(arg, 0, &lg1k_core_mhz);
+}
+early_param("lg1314_core_mhz", lg1k_core_mhz_param);
+
+struct lg1k_corepll {
+	struct clk_hw		hw;
+	void __iomem		*ctrl;
+};
+
+#define to_lg1k_corepll(_hw)	container_of(_hw, struct lg1k_corepll, hw)
+
+static unsigned long lg1k_corepll_recalc_rate(struct clk_hw *hw, unsigned long parent_rate)
+{
+	struct lg1k_corepll *pll = to_lg1k_corepll(hw);
+	u32 r0 = readl_relaxed(pll->ctrl + PLL_CTRL0), r1 = readl_relaxed(pll->ctrl + PLL_CTRL1);
+	unsigned long in_mhz = parent_rate / 1000000;
+
+	return (((FIELD_GET(PLL_NPC, r1) << 2) + FIELD_GET(PLL_NSC, r1)) * in_mhz /
+		(FIELD_GET(PLL_M, r0) + 1) >> FIELD_GET(PLL_FOUT_OD, r1)) * 1000000;
+}
+
+static const struct clk_ops lg1k_corepll_ops = {
+	.recalc_rate	= lg1k_corepll_recalc_rate,
+};
+
+#define PLL_DSS			BIT(2)	/* in CTRL0: spread spectrum disable */
+
+/* Relock corepll for a core clock of core_mhz, as the boot ROM's PLL program does. */
+static void __init lg1k_corepll_set(struct lg1k_corepll *pll, unsigned long in_mhz,
+				    unsigned int core_mhz)
+{
+	u32 r[3] = {
+		readl_relaxed(pll->ctrl + PLL_CTRL0),
+		readl_relaxed(pll->ctrl + PLL_CTRL1),
+		readl_relaxed(pll->ctrl + PLL_CTRL2),
+	};
+
+	if (lg1k_pll_find_ctrl(r, core_mhz * 4 * 1000000UL, in_mhz * 1000000) ||
+	    FIELD_GET(PLL_FOUT_OD, r[1]) || FIELD_GET(PLL_M, r[0])) {
+		pr_err("corepll: no setting for a %u MHz core clock\n", core_mhz);
+		return;
+	}
+	writel_relaxed(r[0] | PLL_DSS, pll->ctrl + PLL_CTRL0);
+	writel_relaxed(r[1], pll->ctrl + PLL_CTRL1);
+	writel_relaxed(r[2], pll->ctrl + PLL_CTRL2);
+	udelay(50);	/* PLL relock */
+	writel(r[0] & ~PLL_DSS, pll->ctrl + PLL_CTRL0);
+	pr_info("corepll: core clock now %u MHz\n", core_mhz);
+}
+
+static struct clk_hw *lg1k_corepll_register(struct device_node *np, const char *parent)
+{
+	struct clk_init_data init = {
+		.name		= "corepll",
+		.ops		= &lg1k_corepll_ops,
+		.parent_names	= &parent,
+		.num_parents	= 1,
+		.flags		= CLK_GET_RATE_NOCACHE,
+	};
+	struct lg1k_corepll *pll;
+	int ret;
+
+	pll = kzalloc(sizeof(*pll), GFP_KERNEL);
+	if (!pll)
+		return ERR_PTR(-ENOMEM);
+	pll->ctrl = of_iomap(np, 4);
+	if (!pll->ctrl) {
+		kfree(pll);
+		return ERR_PTR(-ENOMEM);
+	}
+	/* before registering: the framework caches the rate children derive theirs from */
+	if (lg1k_core_mhz) {
+		struct device_node *xtal = of_parse_phandle(np, "clocks", 0);
+		u32 hz = 0;
+
+		of_property_read_u32(xtal, "clock-frequency", &hz);
+		of_node_put(xtal);
+		if (hz)
+			lg1k_corepll_set(pll, hz / 1000000, lg1k_core_mhz);
+		else
+			pr_err("corepll: no crystal frequency, left as it was\n");
+	}
+
+	pll->hw.init = &init;
+	ret = clk_hw_register(NULL, &pll->hw);
+	if (ret) {
+		iounmap(pll->ctrl);
+		kfree(pll);
+		return ERR_PTR(ret);
+	}
+	return &pll->hw;
+}
+
 static void __init lg1k_clk_setup(struct device_node *np)
 {
 	const char *parent = of_clk_get_parent_name(np, 0);
@@ -330,7 +432,7 @@ static void __init lg1k_clk_setup(struct device_node *np)
 	};
 	struct clk_hw_onecell_data *data;
 	struct lg1k_pll *pll;
-	struct clk_hw *cpu, *gpu;
+	struct clk_hw *cpu, *gpu, *core;
 	int ret;
 
 	if (!parent) {
@@ -375,7 +477,14 @@ static void __init lg1k_clk_setup(struct device_node *np)
 		goto err_unreg_cpu;
 	}
 
+	core = lg1k_corepll_register(np, parent);
+	if (IS_ERR(core)) {
+		pr_err("%pOF: cannot register corepll: %ld\n", np, PTR_ERR(core));
+		goto err_unreg_gpu;
+	}
+
 	data->num = LG1314_CLK_NR;
+	data->hws[LG1314_CLK_COREPLL] = core;
 	data->hws[LG1314_CLK_CPUPLL] = &pll->hw;
 	data->hws[LG1314_CLK_CPU] = cpu;
 	data->hws[LG1314_CLK_GPU] = gpu;
