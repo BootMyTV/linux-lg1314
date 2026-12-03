@@ -25,10 +25,11 @@
  *	xtal ──▶ corepll (PLL) ──▶ core (÷4: bus fabric, video encoder)
  *	                        └──▶ bus clock (÷8: APB peripherals, a DT node)
  *
- * corepll (reg[4], unscrambled) is set once, at boot, from lg1314_core_mhz=
- * (the core clock in MHz; the boot loader leaves 396). Raising it overclocks
- * everything on the core and bus clocks; drivers on the bus clock see the new
- * rate through the clock framework. Otherwise it is read-only.
+ * corepll (reg[4], unscrambled) is set at boot from lg1314_core_mhz= (the core
+ * clock in MHz; the boot loader leaves 396), and again on resume, which runs the
+ * boot loader. Raising it overclocks everything on the core and bus clocks;
+ * drivers on the bus clock see the new rate through the clock framework.
+ * Otherwise it is read-only.
  */
 
 #include <linux/bitfield.h>
@@ -38,6 +39,7 @@
 #include <linux/of.h>
 #include <linux/of_address.h>
 #include <linux/slab.h>
+#include <linux/syscore_ops.h>
 
 #include <dt-bindings/clock/lge,lg1314-clk.h>
 
@@ -323,7 +325,7 @@ err:
 	return ERR_PTR(ret);
 }
 
-static unsigned int lg1k_core_mhz __initdata;
+static unsigned int lg1k_core_mhz;
 
 static int __init lg1k_core_mhz_param(char *arg)
 {
@@ -355,8 +357,8 @@ static const struct clk_ops lg1k_corepll_ops = {
 #define PLL_DSS			BIT(2)	/* in CTRL0: spread spectrum disable */
 
 /* Relock corepll for a core clock of core_mhz, as the boot ROM's PLL program does. */
-static void __init lg1k_corepll_set(struct lg1k_corepll *pll, unsigned long in_mhz,
-				    unsigned int core_mhz)
+static void lg1k_corepll_set(struct lg1k_corepll *pll, unsigned long in_mhz,
+			     unsigned int core_mhz)
 {
 	u32 r[3] = {
 		readl_relaxed(pll->ctrl + PLL_CTRL0),
@@ -376,6 +378,21 @@ static void __init lg1k_corepll_set(struct lg1k_corepll *pll, unsigned long in_m
 	writel(r[0] & ~PLL_DSS, pll->ctrl + PLL_CTRL0);
 	pr_info("corepll: core clock now %u MHz\n", core_mhz);
 }
+
+static unsigned long lg1k_xtal_mhz;
+
+static void lg1k_corepll_resume(void *data)
+{
+	lg1k_corepll_set(data, lg1k_xtal_mhz, lg1k_core_mhz);
+}
+
+static const struct syscore_ops lg1k_corepll_syscore_ops = {
+	.resume = lg1k_corepll_resume,
+};
+
+static struct syscore lg1k_corepll_syscore = {
+	.ops = &lg1k_corepll_syscore_ops,
+};
 
 static struct clk_hw *lg1k_corepll_register(struct device_node *np, const char *parent)
 {
@@ -404,9 +421,10 @@ static struct clk_hw *lg1k_corepll_register(struct device_node *np, const char *
 
 		of_property_read_u32(xtal, "clock-frequency", &hz);
 		of_node_put(xtal);
-		if (hz)
-			lg1k_corepll_set(pll, hz / 1000000, lg1k_core_mhz);
-		else
+		if (hz) {
+			lg1k_xtal_mhz = hz / 1000000;
+			lg1k_corepll_set(pll, lg1k_xtal_mhz, lg1k_core_mhz);
+		} else
 			pr_err("corepll: no crystal frequency, left as it was\n");
 	}
 
@@ -416,6 +434,10 @@ static struct clk_hw *lg1k_corepll_register(struct device_node *np, const char *
 		iounmap(pll->ctrl);
 		kfree(pll);
 		return ERR_PTR(ret);
+	}
+	if (lg1k_core_mhz && lg1k_xtal_mhz) {
+		lg1k_corepll_syscore.data = pll;
+		register_syscore(&lg1k_corepll_syscore);
 	}
 	return &pll->hw;
 }
