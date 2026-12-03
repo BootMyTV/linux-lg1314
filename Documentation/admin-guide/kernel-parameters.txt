@@ -3210,6 +3210,13 @@
 	lapic_timer_c2_ok	[X86,APIC,EARLY] trust the local apic timer
 			in C2 power state.
 
+	lgemmc.rw=	[BLOCK]
+			Partitions of an LG eMMC partition map (see
+			CONFIG_LGEMMC_PARTITION) to leave writable; all others
+			are read-only.
+			Format: <label>[,<label>...] or *
+			Default: apps
+
 	libata.dma=	[LIBATA] DMA control
 			libata.dma=0	  Disable all PATA and SATA DMA
 			libata.dma=1	  PATA and SATA Disk DMA only

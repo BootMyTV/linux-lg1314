@@ -144,6 +144,18 @@ config NVMEM_LAN9662_OTPC
 	  This driver enables the OTP controller available on Microchip LAN9662
 	  SoCs. It controls the access to the OTP memory connected to it.
 
+config NVMEM_LG1314_OTP
+	tristate "LG1314 fuse (OTP) support"
+	depends on ARCH_LG1K || COMPILE_TEST
+	depends on HAVE_ARM_SMCCC
+	help
+	  Read-only access to the fuses of the LG1314 TV SoC, through its
+	  EL3 firmware. They hold per-chip trim values, e.g. the V-by-One
+	  output swing correction.
+
+	  This driver can also be built as a module. If so, the module
+	  will be called nvmem-lg1314-otp.
+
 config NVMEM_LAYERSCAPE_SFP
 	tristate "Layerscape SFP (Security Fuse Processor) support"
 	depends on ARCH_LAYERSCAPE || COMPILE_TEST

@@ -248,6 +248,13 @@ config INTEL_XWAY_PHY
 	  PEF 7061, PEF 7071 and PEF 7072 or integrated into the Intel
 	  SoCs xRX200, xRX300, xRX330, xRX350 and xRX550.
 
+config LG_OMNIPHY
+	tristate "LG OmniPHY (LG1314 internal PHY)"
+	depends on ARCH_LG1K || COMPILE_TEST
+	depends on MFD_SYSCON
+	help
+	  Supports the internal 10/100 PHY of the LG LG1314 DTV SoC.
+
 config LSI_ET1011C_PHY
 	tristate "LSI ET1011C PHY"
 	help

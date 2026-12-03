@@ -210,6 +210,15 @@ config LDM_DEBUG
 
 	  If unsure, say N.
 
+config LGEMMC_PARTITION
+	bool "LG eMMC partition map support" if PARTITION_ADVANCED
+	default y if ARCH_LG1K
+	help
+	  Say Y here to read the partition map ("partinfo") that LG webOS
+	  TVs keep on their eMMC. Partitions are numbered as by LG's own
+	  kernels and labelled with their names. All but "apps" are
+	  read-only unless listed in the lgemmc.rw= kernel parameter.
+
 config SGI_PARTITION
 	bool "SGI partition support" if PARTITION_ADVANCED
 	default y if DEFAULT_SGI_PARTITION
