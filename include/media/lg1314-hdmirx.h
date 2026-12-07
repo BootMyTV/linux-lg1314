@@ -75,11 +75,34 @@ int lg1314_hdmirx_get_signal(struct lg1314_hdmirx *rx, unsigned int connector,
 /* The receiver port carrying part @i (0: leftmost) of a split picture. */
 int lg1314_hdmirx_split_port(struct lg1314_hdmirx *rx, unsigned int i);
 int lg1314_hdmirx_selected_audio(struct lg1314_hdmirx *rx, struct lg1314_hdmirx_audio *aud);
+/* The receiver port of the selected input, whatever its audio; -ENODATA: none */
+int lg1314_hdmirx_selected_port(struct lg1314_hdmirx *rx);
+
+/*
+ * The SoC's audio return channel: the ARC line of receiver port 0 (fed by the audio
+ * block's ARC output) on or off, and, behind an HDMI switch, that line sent out over
+ * eARC.
+ */
+void lg1314_hdmirx_set_arc(struct lg1314_hdmirx *rx, bool on);
+/*
+ * Behind an HDMI switch: @inputs, the inputs' own audio out over eARC (the switch
+ * forwards it as received, and their EDIDs advertise the receiver's formats) instead
+ * of that line, from input @port (-1: none for now); off: the line again.
+ */
+void lg1314_hdmirx_set_earc_source(struct lg1314_hdmirx *rx, bool inputs, int port);
+/*
+ * The eARC receiver's Capabilities Data Structure and audio latency (ms), while one is
+ * connected (lg_hawk2_earc_caps()); -ENODATA without one, -ENODEV without a switch.
+ */
+int lg1314_hdmirx_earc_caps(struct lg1314_hdmirx *rx, u8 *caps, unsigned int len,
+			    u8 *latency);
 
 /*
  * Called (process context) when a connector's signal or audio changes, and when
- * the selection changes; the action is the connector number.
+ * the selection changes; the action is the connector number. Also when the eARC
+ * link changes: action LG1314_HDMIRX_NOTIFY_EARC (no connector).
  */
+#define LG1314_HDMIRX_NOTIFY_EARC	0x100
 int lg1314_hdmirx_register_notifier(struct lg1314_hdmirx *rx, struct notifier_block *nb);
 void lg1314_hdmirx_unregister_notifier(struct lg1314_hdmirx *rx, struct notifier_block *nb);
 

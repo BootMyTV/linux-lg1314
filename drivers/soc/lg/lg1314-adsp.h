@@ -212,6 +212,9 @@ struct lg1314_adsp {
 
 	struct adsp_pcm *pcm;		/* PCM outputs (lg1314-adsp-pcm.c) */
 	struct adsp_hdmi *hdmi;		/* HDMI input audio (lg1314-adsp-hdmi.c) */
+	bool arc;			/* ARC output wants the return channel on */
+	bool earc_pass;			/* HDMI inputs' own audio goes out over eARC */
+	int earc_src;			/* the input it comes from; -1 */
 
 	struct dentry *debugfs;
 	struct adsp_shbuf *dbg_sb;
@@ -266,6 +269,7 @@ struct adsp_shbuf *adsp_shbuf_create_on(struct lg1314_adsp *adsp, int dsp, u32 r
 void adsp_shbuf_destroy(struct adsp_shbuf *sb);
 u32 adsp_shbuf_free_space(struct adsp_shbuf *sb);
 int adsp_shbuf_write_au(struct adsp_shbuf *sb, const void *data, u32 len);
+u32 adsp_shbuf_queued_aus(struct adsp_shbuf *sb);
 void adsp_shbuf_event(struct lg1314_adsp *adsp, u32 uid, const void *param, u32 len);
 
 /* lg1314-adsp-se.c */
@@ -287,11 +291,19 @@ void adsp_pcm_exit(struct lg1314_adsp *adsp);
 void adsp_pcm_lost(struct lg1314_adsp *adsp);
 int adsp_pcm_rebuild(struct lg1314_adsp *adsp);
 int adsp_pcm_hdmi(struct lg1314_adsp *adsp, int port, u32 rate);
+void adsp_pcm_hdmi_select(struct lg1314_adsp *adsp, int port);
 
 /* lg1314-adsp-hdmi.c */
 void adsp_hdmi_init(struct lg1314_adsp *adsp);
 void adsp_hdmi_exit(struct lg1314_adsp *adsp);
 void adsp_hdmi_restart(struct lg1314_adsp *adsp);
+void adsp_hdmi_set_arc(struct lg1314_adsp *adsp, bool on);
+void adsp_hdmi_set_earc_source(struct lg1314_adsp *adsp, bool inputs, int port);
+/* lg1314-adsp-pcm.c: the eARC card's ELD (NULL: no receiver) */
+#define ADSP_ELD_SIZE		128
+void adsp_pcm_set_eld(struct lg1314_adsp *adsp, const u8 *eld, unsigned int len);
+/* lg1314-adsp-core.c: the ARC line's clock (48000 or 192000 Hz) */
+int adsp_arc_set_rate(struct lg1314_adsp *adsp, unsigned int rate);
 struct platform_driver;
 extern struct platform_driver adsp_out_driver;
 

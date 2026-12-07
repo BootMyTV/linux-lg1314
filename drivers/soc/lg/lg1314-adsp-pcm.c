@@ -10,8 +10,8 @@
  *
  * Without a format event the output modules take s32 frames: output_speaker 4
  * slots (0/1 reach the I2S line to the amplifiers), output_spdif and output_hp
- * (the internal DAC's "sub" I2S) 2. Stereo is
- * expanded to that here.
+ * (the internal DAC's "sub" I2S) 2, output_arc (the ARC line to the HDMI
+ * switch, which sends it out over eARC) 2. Stereo is expanded to that here.
  *
  * The speakers go through LG's sound engine instead when its tuning file is
  * there (lg1314-adsp-se.c: stock's legacy chain, 2 x s32 frames); the plain
@@ -31,21 +31,32 @@
 #include <linux/string.h>
 #include <linux/workqueue.h>
 
+#include <sound/asoundef.h>
+#include <sound/control.h>
+#include <sound/info.h>
 #include <sound/pcm.h>
+#include <sound/pcm_drm_eld.h>
 #include <sound/pcm_params.h>
 #include <sound/soc.h>
 
 #include "lg1314-adsp.h"
 
 #define OUT_DSP			1
-#define OUT_AU_FRAMES		512			/* 10.7 ms per AU */
+#define OUT_AU_FRAMES		512			/* at 48 kHz: 10.7 ms per AU */
 #define OUT_MAX_AU		8
 /* buffer size in AUs: after the header and an AU of slack, 4 AUs (43 ms) queue */
 #define OUT_SHBUF_AUS		6
+#define OUT_QUEUE_AUS		4
+#define OUT_BASE_RATE		48000
 
 /* output_spdif commands (module_cmd_spdifout.h) */
 #define SPDIF_CMD_SET_OUTFORMAT	ADSP_CMD(0x5a00, 8)	/* {0 PCM / 1 ES, fs (ES)} */
 #define SPDIF_CMD_SET_LIGHT	ADSP_CMD(0x5a04, 4)	/* {on} */
+#define SPDIF_CMD_SET_IEC958VALID ADSP_CMD(0x5a0c, 4)	/* {0 PCM, 1 ES}: stock at connect */
+
+/* output_arc commands (module_cmd_arcout.h; the IDs checked in the 05.50 DSP1 image) */
+#define ARC_CMD_SET_OUTFORMAT	ADSP_CMD(0x6000, 8)	/* {0 PCM / 1 ES, fs} */
+#define ARC_CMD_SET_IEC958VALID	ADSP_CMD(0x6005, 4)	/* {0 PCM, 1 ES} */
 
 /* audio block: S/PDIF output enable ("light") */
 #define AUD_SPDIFOUT_SEL	0x610
@@ -58,7 +69,7 @@ MODULE_PARM_DESC(speaker_se, "Speakers through the sound engine (if lg1314/lgse.
 #define OUT_FORMATS		(SNDRV_PCM_FMTBIT_S16_LE | SNDRV_PCM_FMTBIT_S24_LE | \
 				 SNDRV_PCM_FMTBIT_S32_LE)
 
-enum { OUT_SPEAKER, OUT_SPDIF, OUT_HP, OUT_NUM };
+enum { OUT_SPEAKER, OUT_SPDIF, OUT_HP, OUT_ARC, OUT_NUM };
 
 struct adsp_out;
 
@@ -68,6 +79,20 @@ struct adsp_out_desc {
 	const char *module;
 	unsigned int slots;		/* s32 per frame */
 	bool hdmi;			/* can take the HDMI input */
+	/*
+	 * IEC 60958 line: the module command that sets the channel status's
+	 * non-PCM bit ("IEC958VALID"); 0: not an IEC 60958 output.
+	 */
+	u32 iec958valid;
+	bool eld;			/* the card carries the receiver's ELD (eARC) */
+	/*
+	 * Rates besides 48 kHz (IEC 61937 E-AC3 runs the line at 4 x 48 kHz): ALSA
+	 * rate bits, the highest one, and the switch. AUs scale with the rate (same
+	 * duration), so the queue is the same 43 ms at every rate.
+	 */
+	unsigned int rates;
+	unsigned int max_rate;
+	int (*set_rate)(struct adsp_out *o, unsigned int rate);
 	int (*setup)(struct adsp_out *o);
 	void (*teardown)(struct adsp_out *o);
 };
@@ -87,7 +112,13 @@ struct adsp_out {
 	unsigned int slots;		/* s32 per frame in the shared buffer */
 	struct adsp_shbuf *sb;
 	struct work_struct fill_work;
+	struct mutex fill_lock;		/* AU size vs. the fill */
+	unsigned int rate;		/* line rate (Hz) */
+	unsigned int au_frames;		/* per AU at that rate */
 	unsigned int au_bytes;
+	/* IEC 60958 channel status as set ("IEC958 Playback Default"), iec_lock held */
+	struct mutex iec_lock;
+	u8 iec958[4];
 
 	spinlock_t lock;			/* stream state below */
 	struct snd_pcm_substream *substream;	/* running */
@@ -103,10 +134,33 @@ struct adsp_pcm {
 	struct mutex hdmi_lock;		/* the HDMI routing below */
 	int hdmi_target;		/* output for the HDMI input (control) */
 	int hdmi_port;			/* receiver port playing, -1: none */
+	int hdmi_sel;			/* receiver port shown (eARC forwarding), -1: none */
 	u32 hdmi_rate;			/* its sample rate (Hz) */
 	int hdmi_on;			/* output playing it, -1: none */
 	u32 hdmi_out;			/* the HDMI branch's end (a gain) */
+	/* the eARC receiver's ELD (adsp_pcm_set_eld), eld_lock held */
+	struct mutex eld_lock;
+	u8 eld[ADSP_ELD_SIZE];
+	unsigned int eld_len;
+	struct snd_parsed_hdmi_eld eld_parsed;
+	struct snd_card *eld_card;	/* the eARC card, while it exists */
+	struct snd_kcontrol *eld_kctl;
 };
+
+/*
+ * The line's non-PCM flag (channel status bit 1, IEC 60958-3) from the status set:
+ * stock's IEC958VALID (1 for an ES output, 0 for PCM and DTS-CD). Bitstreams played
+ * as PCM samples (IEC 61937, the players' passthrough) set it through the control.
+ */
+static int adsp_out_iec958_apply(struct adsp_out *o)
+{
+	u32 es = !!(o->iec958[0] & IEC958_AES0_NONAUDIO);
+
+	if (!o->desc->iec958valid || !o->mod)
+		return 0;
+	return adsp_module_cmd(o->adsp, o->mod, o->desc->iec958valid, &es, sizeof(es),
+			       NULL, 0);
+}
 
 static int adsp_spdif_setup(struct adsp_out *o)
 {
@@ -115,6 +169,11 @@ static int adsp_spdif_setup(struct adsp_out *o)
 
 	ret = adsp_module_cmd(o->adsp, o->mod, SPDIF_CMD_SET_OUTFORMAT, fmt, sizeof(fmt),
 			      NULL, 0);
+	if (!ret) {
+		mutex_lock(&o->iec_lock);
+		ret = adsp_out_iec958_apply(o);
+		mutex_unlock(&o->iec_lock);
+	}
 	if (!ret)
 		ret = adsp_module_cmd(o->adsp, o->mod, SPDIF_CMD_SET_LIGHT, &on, sizeof(on),
 				      NULL, 0);
@@ -130,6 +189,43 @@ static void adsp_spdif_teardown(struct adsp_out *o)
 		adsp_rd(o->adsp, AUD_SPDIFOUT_SEL) & ~AUD_SPDIFOUT_ENABLE);
 }
 
+/*
+ * Stock (05.50 kernel) for output 3: SetArcFreq -> ARC_CMD_SET_OUTFORMAT {PCM, 48000},
+ * ARC_CMD_SET_IEC958VALID {PCM} at connect, then the receiver's ARC line on
+ * (HDMI20_HAL_Rx_Set_HDMIARC) and the switch's audio source; the audio block's
+ * hdmi_arc_sel is set at init (lg1314-adsp-core.c). Clocks: DTO 1, set with the others.
+ */
+static int adsp_arc_out_rate(struct adsp_out *o, unsigned int rate)
+{
+	/* stock AUDIO_SetArcFreq: the clock, then ARC_CMD_SET_OUTFORMAT {PCM, fs} */
+	u32 fmt[2] = { 0, rate };
+	int ret = adsp_arc_set_rate(o->adsp, rate);
+
+	if (!ret)
+		ret = adsp_module_cmd(o->adsp, o->mod, ARC_CMD_SET_OUTFORMAT, fmt, sizeof(fmt),
+				      NULL, 0);
+	return ret;
+}
+
+static int adsp_arc_setup(struct adsp_out *o)
+{
+	int ret = adsp_arc_out_rate(o, o->rate);
+
+	if (!ret) {
+		mutex_lock(&o->iec_lock);
+		ret = adsp_out_iec958_apply(o);
+		mutex_unlock(&o->iec_lock);
+	}
+	if (!ret)
+		adsp_hdmi_set_arc(o->adsp, true);
+	return ret;
+}
+
+static void adsp_arc_teardown(struct adsp_out *o)
+{
+	adsp_hdmi_set_arc(o->adsp, false);
+}
+
 static const struct adsp_out_desc adsp_outs[OUT_NUM] = {
 	[OUT_SPEAKER] = {
 		.node = "speaker", .pcm_name = "Built-in",
@@ -139,11 +235,22 @@ static const struct adsp_out_desc adsp_outs[OUT_NUM] = {
 		.node = "spdif", .pcm_name = "S/PDIF",
 		.module = "output_spdif", .slots = 2,
 		.setup = adsp_spdif_setup, .teardown = adsp_spdif_teardown,
+		.iec958valid = SPDIF_CMD_SET_IEC958VALID,
 		.hdmi = true,
 	},
 	[OUT_HP] = {
 		.node = "headphones", .pcm_name = "Analog",
 		.module = "output_hp", .slots = 2,
+		.hdmi = true,
+	},
+	[OUT_ARC] = {
+		.node = "arc", .pcm_name = "HDMI eARC",
+		.module = "output_arc", .slots = 2,
+		.setup = adsp_arc_setup, .teardown = adsp_arc_teardown,
+		.iec958valid = ARC_CMD_SET_IEC958VALID,
+		.eld = true,
+		.rates = SNDRV_PCM_RATE_192000, .max_rate = 192000,
+		.set_rate = adsp_arc_out_rate,
 		.hdmi = true,
 	},
 };
@@ -181,7 +288,7 @@ static struct snd_pcm_substream *adsp_out_take(struct adsp_out *o)
 	if (!o->substream)
 		goto out;
 	rt = o->substream->runtime;
-	for (i = 0; i < OUT_AU_FRAMES; i++) {
+	for (i = 0; i < o->au_frames; i++) {
 		s32 *dst = &o->au[i * slots];
 
 		for (c = 0; c < 2; c++) {
@@ -214,13 +321,31 @@ static void adsp_out_fill(struct work_struct *work)
 	struct adsp_out *o = container_of(work, struct adsp_out, fill_work);
 	struct snd_pcm_substream *elapsed;
 
-	while (adsp_shbuf_free_space(o->sb) >= o->au_bytes) {
+	mutex_lock(&o->fill_lock);
+	while (adsp_shbuf_queued_aus(o->sb) < OUT_QUEUE_AUS &&
+	       adsp_shbuf_free_space(o->sb) >= o->au_bytes) {
 		elapsed = adsp_out_take(o);
 		if (adsp_shbuf_write_au(o->sb, o->au, o->au_bytes))
 			break;
 		if (elapsed)
 			snd_pcm_period_elapsed(elapsed);
 	}
+	mutex_unlock(&o->fill_lock);
+}
+
+static void adsp_out_set_au(struct adsp_out *o, unsigned int rate)
+{
+	o->rate = rate;
+	o->au_frames = OUT_AU_FRAMES * (rate / OUT_BASE_RATE);
+	o->au_bytes = o->au_frames * o->slots * sizeof(s32);
+}
+
+/* The largest AU (at the output's highest rate): the buffer's access size. */
+static unsigned int adsp_out_au_max(struct adsp_out *o)
+{
+	unsigned int max = o->desc->max_rate ?: OUT_BASE_RATE;
+
+	return OUT_AU_FRAMES * (max / OUT_BASE_RATE) * o->slots * sizeof(s32);
 }
 
 /* BM_EVT_READ: the glue consumed data (called from the IPC rx work). */
@@ -238,8 +363,33 @@ static struct adsp_out *to_out(struct snd_soc_component *c)
 
 static int adsp_out_open(struct snd_soc_component *c, struct snd_pcm_substream *ss)
 {
+	const struct adsp_out_desc *desc = to_out(c)->desc;
+
 	snd_soc_set_runtime_hwparams(ss, &adsp_out_hw);
+	ss->runtime->hw.rates |= desc->rates;
+	if (desc->max_rate)
+		ss->runtime->hw.rate_max = desc->max_rate;
 	return snd_pcm_hw_constraint_integer(ss->runtime, SNDRV_PCM_HW_PARAM_PERIODS);
+}
+
+/* A new rate: the line's clock, then AUs of the same duration. */
+static int adsp_out_hw_params(struct snd_soc_component *c, struct snd_pcm_substream *ss,
+			      struct snd_pcm_hw_params *params)
+{
+	struct adsp_out *o = to_out(c);
+	unsigned int rate = params_rate(params);
+	int ret = 0;
+
+	if (!o->desc->set_rate || rate == o->rate)
+		return 0;
+	mutex_lock(&o->fill_lock);
+	ret = o->desc->set_rate(o, rate);
+	if (!ret)
+		adsp_out_set_au(o, rate);
+	mutex_unlock(&o->fill_lock);
+	if (!ret)
+		dev_info(o->adsp->dev, "%s: %u Hz\n", o->desc->module, rate);
+	return ret;
 }
 
 static int adsp_out_prepare(struct snd_soc_component *c, struct snd_pcm_substream *ss)
@@ -341,9 +491,176 @@ static int adsp_out_hw_free(struct snd_soc_component *c, struct snd_pcm_substrea
 
 static const struct snd_kcontrol_new adsp_hdmi_target_control;
 
+/*
+ * "IEC958 Playback Default" / "Con Mask", as other S/PDIF drivers: ALSA's iec958
+ * PCM (our card files, a ctl_elems hook) writes the status the player asks for, with
+ * AES0 non-audio for passthrough, and puts the old one back after.
+ */
+static int adsp_iec958_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	ui->type = SNDRV_CTL_ELEM_TYPE_IEC958;
+	ui->count = 1;
+	return 0;
+}
+
+static int adsp_iec958_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct adsp_out *o = snd_kcontrol_chip(kc);
+
+	mutex_lock(&o->iec_lock);
+	memcpy(uv->value.iec958.status, o->iec958, sizeof(o->iec958));
+	mutex_unlock(&o->iec_lock);
+	return 0;
+}
+
+static int adsp_iec958_put(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct adsp_out *o = snd_kcontrol_chip(kc);
+	bool nonaudio;
+	int ret = 0;
+
+	mutex_lock(&o->iec_lock);
+	if (!memcmp(o->iec958, uv->value.iec958.status, sizeof(o->iec958))) {
+		mutex_unlock(&o->iec_lock);
+		return 0;
+	}
+	nonaudio = (o->iec958[0] ^ uv->value.iec958.status[0]) & IEC958_AES0_NONAUDIO;
+	memcpy(o->iec958, uv->value.iec958.status, sizeof(o->iec958));
+	if (nonaudio)
+		ret = adsp_out_iec958_apply(o);
+	mutex_unlock(&o->iec_lock);
+	return ret ? ret : 1;
+}
+
+static int adsp_iec958_mask_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	/* only the non-audio bit reaches the line */
+	uv->value.iec958.status[0] = IEC958_AES0_NONAUDIO;
+	return 0;
+}
+
+static const struct snd_kcontrol_new adsp_iec958_controls[] = {
+	{
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = SNDRV_CTL_NAME_IEC958("", PLAYBACK, DEFAULT),
+		.info = adsp_iec958_info,
+		.get = adsp_iec958_get,
+		.put = adsp_iec958_put,
+	},
+	{
+		.access = SNDRV_CTL_ELEM_ACCESS_READ,
+		.iface = SNDRV_CTL_ELEM_IFACE_MIXER,
+		.name = SNDRV_CTL_NAME_IEC958("", PLAYBACK, CON_MASK),
+		.info = adsp_iec958_info,
+		.get = adsp_iec958_mask_get,
+	},
+};
+
+/*
+ * "ELD" (iface PCM, device 0), as ALSA's HDMI drivers: the receiver's audio
+ * capabilities for players; /proc/asound/<card>/eld#0.0 shows it decoded.
+ */
+static int adsp_eld_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
+{
+	ui->type = SNDRV_CTL_ELEM_TYPE_BYTES;
+	ui->count = ADSP_ELD_SIZE;
+	return 0;
+}
+
+static int adsp_eld_get(struct snd_kcontrol *kc, struct snd_ctl_elem_value *uv)
+{
+	struct adsp_pcm *pcm = snd_kcontrol_chip(kc);
+
+	mutex_lock(&pcm->eld_lock);
+	memcpy(uv->value.bytes.data, pcm->eld, ADSP_ELD_SIZE);
+	mutex_unlock(&pcm->eld_lock);
+	return 0;
+}
+
+static const struct snd_kcontrol_new adsp_eld_control = {
+	.access = SNDRV_CTL_ELEM_ACCESS_READ | SNDRV_CTL_ELEM_ACCESS_VOLATILE,
+	.iface = SNDRV_CTL_ELEM_IFACE_PCM,
+	.name = "ELD",
+	.info = adsp_eld_info,
+	.get = adsp_eld_get,
+};
+
+static void adsp_eld_proc_read(struct snd_info_entry *entry, struct snd_info_buffer *buf)
+{
+	struct adsp_pcm *pcm = entry->private_data;
+
+	mutex_lock(&pcm->eld_lock);
+	if (pcm->eld_len)
+		snd_print_eld_info(&pcm->eld_parsed, buf);
+	else
+		snd_iprintf(buf, "monitor_present\t\t0\n");
+	mutex_unlock(&pcm->eld_lock);
+}
+
+void adsp_pcm_set_eld(struct lg1314_adsp *adsp, const u8 *eld, unsigned int len)
+{
+	struct adsp_pcm *pcm = adsp->pcm;
+
+	if (!pcm)
+		return;
+	mutex_lock(&pcm->eld_lock);
+	if (len == pcm->eld_len && (!len || !memcmp(eld, pcm->eld, len))) {
+		mutex_unlock(&pcm->eld_lock);
+		return;
+	}
+	memset(pcm->eld, 0, sizeof(pcm->eld));
+	if (len)
+		memcpy(pcm->eld, eld, min_t(unsigned int, len, sizeof(pcm->eld)));
+	pcm->eld_len = len;
+	if (len && snd_parse_eld(adsp->dev, &pcm->eld_parsed, pcm->eld, len))
+		pcm->eld_len = 0;
+	if (pcm->eld_len) {
+		snd_show_eld(adsp->dev, &pcm->eld_parsed);
+		dev_info(adsp->dev, "eARC receiver: %d formats, speakers %#x (ELD)\n",
+			 pcm->eld_parsed.sad_count, pcm->eld_parsed.spk_alloc);
+	} else {
+		dev_info(adsp->dev, "eARC receiver: none\n");
+	}
+	if (pcm->eld_kctl)
+		snd_ctl_notify(pcm->eld_card, SNDRV_CTL_EVENT_MASK_VALUE, &pcm->eld_kctl->id);
+	mutex_unlock(&pcm->eld_lock);
+}
+
+static int adsp_out_add_eld(struct snd_soc_component *c, struct adsp_pcm *pcm)
+{
+	struct snd_card *card = c->card->snd_card;
+	struct snd_kcontrol *kctl = snd_ctl_new1(&adsp_eld_control, pcm);
+	int ret = snd_ctl_add(card, kctl);	/* frees kctl on failure */
+
+	if (ret)
+		return ret;
+	ret = snd_card_ro_proc_new(card, "eld#0.0", pcm, adsp_eld_proc_read);
+	if (ret)
+		return ret;
+	mutex_lock(&pcm->eld_lock);
+	pcm->eld_card = card;
+	pcm->eld_kctl = kctl;
+	mutex_unlock(&pcm->eld_lock);
+	return 0;
+}
+
+/* The card goes with the output's component. */
+static void adsp_out_drop_eld(struct adsp_out *o)
+{
+	struct adsp_pcm *pcm = o->adsp->pcm;
+
+	if (!o->desc->eld || !pcm)
+		return;
+	mutex_lock(&pcm->eld_lock);
+	pcm->eld_card = NULL;
+	pcm->eld_kctl = NULL;
+	mutex_unlock(&pcm->eld_lock);
+}
+
 static int adsp_out_component_probe(struct snd_soc_component *c)
 {
 	struct adsp_out *o = to_out(c);
+	int i;
 
 	o->component = c;
 	int ret = o->se ? adsp_se_add_controls(c, o->se) : 0;
@@ -351,6 +668,10 @@ static int adsp_out_component_probe(struct snd_soc_component *c)
 	if (!ret && o->se)
 		ret = snd_ctl_add(c->card->snd_card,
 				  snd_ctl_new1(&adsp_hdmi_target_control, o->adsp));
+	for (i = 0; !ret && o->desc->iec958valid && i < ARRAY_SIZE(adsp_iec958_controls); i++)
+		ret = snd_ctl_add(c->card->snd_card, snd_ctl_new1(&adsp_iec958_controls[i], o));
+	if (!ret && o->desc->eld)
+		ret = adsp_out_add_eld(c, o->adsp->pcm);
 	return ret;
 }
 
@@ -362,6 +683,7 @@ static const struct snd_soc_component_driver adsp_out_component = {
 	.trigger = adsp_out_trigger,
 	.pointer = adsp_out_pointer,
 	.sync_stop = adsp_out_sync_stop,
+	.hw_params = adsp_out_hw_params,
 	.hw_free = adsp_out_hw_free,
 	.pcm_construct = adsp_out_construct,
 };
@@ -411,6 +733,16 @@ static struct snd_soc_dai_driver adsp_out_dais[OUT_NUM] = {
 		},
 		.ops = &adsp_i2s_dai_ops,
 	},
+	[OUT_ARC] = {
+		.name = "lg1314-adsp-arc",
+		.playback = {
+			.stream_name = "ARC Playback",
+			.channels_min = 2,
+			.channels_max = 2,
+			.rates = SNDRV_PCM_RATE_48000 | SNDRV_PCM_RATE_192000,
+			.formats = OUT_FORMATS,
+		},
+	},
 };
 
 /* The per-output child devices ("lg1314-adsp-out"): register the component. */
@@ -437,7 +769,7 @@ static int adsp_out_init_se(struct adsp_out *o, u32 reader)
 	int ret;
 
 	o->slots = 2;
-	o->au_bytes = OUT_AU_FRAMES * o->slots * sizeof(s32);
+	adsp_out_set_au(o, OUT_BASE_RATE);
 	if (!o->au)
 		o->au = devm_kzalloc(adsp->dev, o->au_bytes, GFP_KERNEL);
 	if (!o->au)
@@ -519,9 +851,9 @@ static int adsp_out_build(struct adsp_out *o)
 	o->built = true;
 
 	o->slots = desc->slots;
-	o->au_bytes = OUT_AU_FRAMES * o->slots * sizeof(s32);
+	adsp_out_set_au(o, o->rate ?: OUT_BASE_RATE);
 	if (!o->au)
-		o->au = devm_kzalloc(dev, o->au_bytes, GFP_KERNEL);
+		o->au = devm_kzalloc(dev, adsp_out_au_max(o), GFP_KERNEL);
 	if (!o->au)
 		return -ENOMEM;
 	ret = adsp_module_create(adsp, OUT_DSP, "glue", &o->glue);
@@ -535,8 +867,8 @@ static int adsp_out_build(struct adsp_out *o)
 		ret = adsp_module_connect(adsp, o->glue, 0, o->mod, 0);
 	if (ret)
 		return ret;
-	o->sb = adsp_shbuf_create(adsp, o->glue, OUT_SHBUF_AUS * o->au_bytes, o->au_bytes,
-				  OUT_MAX_AU);
+	o->sb = adsp_shbuf_create(adsp, o->glue, OUT_SHBUF_AUS * adsp_out_au_max(o),
+				  adsp_out_au_max(o), OUT_MAX_AU);
 	if (IS_ERR(o->sb))
 		return PTR_ERR(o->sb);
 	o->sb->priv = o;
@@ -561,6 +893,12 @@ static int adsp_out_init(struct lg1314_adsp *adsp, struct adsp_out *o, int index
 	o->desc = &adsp_outs[index];
 	o->index = index;
 	spin_lock_init(&o->lock);
+	mutex_init(&o->iec_lock);
+	mutex_init(&o->fill_lock);
+	/* ALSA's iec958 defaults (pcm/iec958.conf): consumer PCM, 48 kHz */
+	o->iec958[0] = IEC958_AES0_CON_NOT_COPYRIGHT;
+	o->iec958[1] = IEC958_AES1_CON_ORIGINAL | IEC958_AES1_CON_PCM_CODER;
+	o->iec958[3] = IEC958_AES3_CON_FS_48000;
 	INIT_WORK(&o->fill_work, adsp_out_fill);
 	INIT_WORK(&o->hold_work, adsp_out_hold_work);
 	return adsp_out_build(o);
@@ -611,6 +949,7 @@ static void adsp_out_exit(struct adsp_out *o)
 	if (!o->adsp)
 		return;
 	if (o->pdev) {
+		adsp_out_drop_eld(o);
 		platform_device_unregister(o->pdev);
 		o->pdev = NULL;
 	}
@@ -623,12 +962,26 @@ static void adsp_out_exit(struct adsp_out *o)
 	o->se = NULL;
 }
 
-/* Play the HDMI input (port, -1: none) on the selected output. hdmi_lock held. */
+/*
+ * Play the HDMI input (port, -1: none) on the selected output. hdmi_lock held. On
+ * eARC the HDMI switch forwards the input's own audio (bitstreams, multichannel, as
+ * stock's bypass), so the DSPs play none of it there.
+ */
 static int adsp_pcm_hdmi_route(struct lg1314_adsp *adsp)
 {
 	struct adsp_pcm *pcm = adsp->pcm;
-	int i, port = pcm->hdmi_port, on = port >= 0 ? pcm->hdmi_target : -1, ret;
-	struct adsp_out *t = on >= 0 ? &pcm->out[on] : NULL;
+	int i, port = pcm->hdmi_port, on, ret;
+	struct adsp_out *t;
+
+	if (pcm->hdmi_target == OUT_ARC) {
+		/* follows the input shown, not its audio here (which errors come and go in) */
+		adsp_hdmi_set_earc_source(adsp, true, pcm->hdmi_sel);
+		port = -1;
+	} else {
+		adsp_hdmi_set_earc_source(adsp, false, -1);
+	}
+	on = port >= 0 ? pcm->hdmi_target : -1;
+	t = on >= 0 ? &pcm->out[on] : NULL;
 
 	/* the output it leaves: its mixer must not wait for the branch's end */
 	if (pcm->hdmi_on > OUT_SPEAKER && pcm->hdmi_on != on)
@@ -679,9 +1032,27 @@ int adsp_pcm_hdmi(struct lg1314_adsp *adsp, int port, u32 rate)
 	return ret;
 }
 
+/* The receiver port of the input shown (-1: none), for the switch's eARC forwarding */
+void adsp_pcm_hdmi_select(struct lg1314_adsp *adsp, int port)
+{
+	struct adsp_pcm *pcm = adsp->pcm;
+
+	if (!pcm)
+		return;
+	if (port < 0)
+		port = -1;
+	mutex_lock(&pcm->hdmi_lock);
+	if (port != pcm->hdmi_sel) {
+		pcm->hdmi_sel = port;
+		adsp_pcm_hdmi_route(adsp);
+	}
+	mutex_unlock(&pcm->hdmi_lock);
+}
+
 /* "HDMI Input Output": where the HDMI input's audio plays (players set it). */
 static const char * const adsp_hdmi_targets[OUT_NUM] = {
 	[OUT_SPEAKER] = "Speakers", [OUT_SPDIF] = "Optical", [OUT_HP] = "Headphones",
+	[OUT_ARC] = "eARC",
 };
 
 static int adsp_hdmi_target_info(struct snd_kcontrol *kc, struct snd_ctl_elem_info *ui)
@@ -759,6 +1130,7 @@ void adsp_pcm_lost(struct lg1314_adsp *adsp)
 		}
 	}
 	pcm->hdmi_port = -1;
+	pcm->hdmi_sel = -1;
 	pcm->hdmi_on = -1;
 	pcm->hdmi_out = 0;
 	mutex_unlock(&pcm->hdmi_lock);
@@ -795,7 +1167,9 @@ int adsp_pcm_init(struct lg1314_adsp *adsp)
 	if (!pcm)
 		return -ENOMEM;
 	mutex_init(&pcm->hdmi_lock);
+	mutex_init(&pcm->eld_lock);
 	pcm->hdmi_port = -1;
+	pcm->hdmi_sel = -1;
 	pcm->hdmi_on = -1;
 	pcm->hdmi_target = OUT_SPEAKER;
 	pcm->wq = alloc_ordered_workqueue("adsp-pcm", WQ_HIGHPRI);

@@ -14,6 +14,17 @@ config CEC_CROS_EC
 	  The CEC bus is present in the HDMI connector and enables communication
 	  between compatible devices.
 
+config CEC_LG1314_MICOM
+	tristate "LG1314 standby MICOM HDMI-CEC driver"
+	depends on MFD_LG1314_MICOM
+	select CEC_CORE
+	help
+	  HDMI-CEC of LG1314-based TVs, whose standby microcontroller
+	  (MICOM) drives the CEC line, through the generic CEC framework.
+
+	  To compile this driver as a module, choose M here: the module
+	  will be called lg1314-micom-cec.
+
 config CEC_MESON_AO
 	tristate "Amlogic Meson AO CEC driver"
 	depends on ARCH_MESON || COMPILE_TEST

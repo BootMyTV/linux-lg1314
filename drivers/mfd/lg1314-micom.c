@@ -23,6 +23,10 @@
  *
  * Commands are plain I2C writes (no register address); queries write an opcode
  * and read the reply. Every transfer is retried, as the vendor stack does.
+ *
+ * The core polls the MICOM's event queue (remote keys, CEC) and passes events to
+ * the children. The poll doubles as the host watchdog the MICOM expects, so it
+ * runs whenever the host is active, whoever listens.
  */
 
 #include <linux/delay.h>
@@ -45,6 +49,11 @@
 #define MICOM_CMD_INSTANT		0x26	/* {state, power-off reason, real} */
 #define MICOM_CMD_INSTANT_TIMEOUT	0xd5
 #define MICOM_QRY_POWERON_REASON	0x9a
+#define MICOM_QRY_EVENT			0xc0
+#define MICOM_EVENT_NONE		0xff
+
+#define MICOM_POLL_MS			40	/* as the vendor stack polls */
+#define MICOM_MAX_EVENTS_PER_POLL	8	/* drain bursts without hogging the bus */
 
 #define MICOM_POWER_STATE_ACTIVE	0x03
 #define MICOM_POWER_STATE_SUSPEND	0x07
@@ -62,6 +71,7 @@
 struct lg1314_micom_priv {
 	struct lg1314_micom micom;	/* first: it is the i2c clientdata */
 	struct work_struct combo_work;
+	struct delayed_work poll_work;
 	struct notifier_block pm_nb;
 	bool armed;
 	bool combo_off;
@@ -100,6 +110,39 @@ int lg1314_micom_query(struct lg1314_micom *micom, u8 opcode, u8 *buf,
 }
 EXPORT_SYMBOL_GPL(lg1314_micom_query);
 
+int lg1314_micom_register_event_notifier(struct lg1314_micom *micom,
+					 struct notifier_block *nb)
+{
+	return blocking_notifier_chain_register(&micom->event_nh, nb);
+}
+EXPORT_SYMBOL_GPL(lg1314_micom_register_event_notifier);
+
+void lg1314_micom_unregister_event_notifier(struct lg1314_micom *micom,
+					    struct notifier_block *nb)
+{
+	blocking_notifier_chain_unregister(&micom->event_nh, nb);
+}
+EXPORT_SYMBOL_GPL(lg1314_micom_unregister_event_notifier);
+
+static void micom_poll_work(struct work_struct *work)
+{
+	struct lg1314_micom_priv *priv =
+		container_of(to_delayed_work(work), struct lg1314_micom_priv, poll_work);
+	struct lg1314_micom *micom = &priv->micom;
+	u8 ev[LG1314_MICOM_EVENT_LEN];
+	int i;
+
+	for (i = 0; i < MICOM_MAX_EVENTS_PER_POLL; i++) {
+		if (lg1314_micom_query(micom, MICOM_QRY_EVENT, ev, sizeof(ev)))
+			break;
+		if (ev[0] == MICOM_EVENT_NONE)
+			break;
+		dev_dbg(micom->dev, "event %*ph\n", (int)sizeof(ev), ev);
+		blocking_notifier_call_chain(&micom->event_nh, ev[0], ev);
+	}
+	schedule_delayed_work(&priv->poll_work, msecs_to_jiffies(MICOM_POLL_MS));
+}
+
 static int micom_combo_set(struct lg1314_micom *micom, bool on)
 {
 	const u8 power[] = { MICOM_CMD_COMBO_POWER, on };
@@ -137,6 +180,7 @@ static const struct mfd_cell lg1314_micom_cells[] = {
 	{ .name = "lg1314-micom-rtc" },
 	{ .name = "lg1314-micom-pwrkey" },
 	{ .name = "lg1314-micom-gpio" },
+	{ .name = "lg1314-micom-cec" },
 };
 
 /*
@@ -172,6 +216,8 @@ static int lg1314_micom_probe(struct i2c_client *client)
 	priv->micom.dev = dev;
 	priv->micom.client = client;
 	INIT_WORK(&priv->combo_work, micom_combo_cycle_work);
+	INIT_DELAYED_WORK(&priv->poll_work, micom_poll_work);
+	BLOCKING_INIT_NOTIFIER_HEAD(&priv->micom.event_nh);
 	i2c_set_clientdata(client, &priv->micom);
 
 	lg1314_micom_activate(priv);
@@ -188,6 +234,7 @@ static int lg1314_micom_probe(struct i2c_client *client)
 		return ret;
 
 	schedule_work(&priv->combo_work);
+	schedule_delayed_work(&priv->poll_work, 0);
 	priv->pm_nb.notifier_call = lg1314_micom_pm_notify;
 	register_pm_notifier(&priv->pm_nb);
 	return 0;
@@ -198,6 +245,7 @@ static void lg1314_micom_remove(struct i2c_client *client)
 	struct lg1314_micom_priv *priv = i2c_get_clientdata(client);
 
 	unregister_pm_notifier(&priv->pm_nb);
+	cancel_delayed_work_sync(&priv->poll_work);
 	cancel_work_sync(&priv->combo_work);
 }
 
@@ -206,6 +254,7 @@ static void lg1314_micom_shutdown(struct i2c_client *client)
 	struct lg1314_micom_priv *priv = i2c_get_clientdata(client);
 	int ret;
 
+	cancel_delayed_work_sync(&priv->poll_work);
 	cancel_work_sync(&priv->combo_work);
 	ret = micom_combo_set(&priv->micom, false);
 	if (ret)
@@ -230,6 +279,7 @@ static int lg1314_micom_suspend(struct device *dev)
 	struct lg1314_micom *micom = &priv->micom;
 	int ret;
 
+	cancel_delayed_work_sync(&priv->poll_work);
 	if (pm_suspend_target_state != PM_SUSPEND_MEM)
 		return 0;
 
@@ -245,6 +295,7 @@ static int lg1314_micom_suspend(struct device *dev)
 		/* a failed suspend gets no resume call */
 		dev_err(dev, "failed to arm suspend-to-RAM: %d\n", ret);
 		lg1314_micom_activate(priv);
+		schedule_delayed_work(&priv->poll_work, 0);
 		return ret;
 	}
 	return 0;
@@ -303,6 +354,7 @@ static int lg1314_micom_resume(struct device *dev)
 
 	if (priv->armed)
 		lg1314_micom_activate(priv);
+	schedule_delayed_work(&priv->poll_work, 0);
 	return 0;
 }
 

@@ -292,6 +292,17 @@
 				};
 			};
 		};
+
+		/* the ARC line (HDMI receiver port 0), sent out over eARC by the switch */
+		adsp_arc: arc {
+			#sound-dai-cells = <0>;
+
+			adsp_arc_port: port {
+				adsp_arc_ep: endpoint {
+					remote-endpoint = <&arc_tx_ep>;
+				};
+			};
+		};
 	};
 
 	/* Internal DAC: headphone / line out. */
@@ -336,6 +347,23 @@
 		compatible = "audio-graph-card2";
 		label = "Optical";
 		links = <&adsp_spdif_port>;
+	};
+
+	arc_tx: arc-tx {
+		compatible = "linux,spdif-dit";
+		#sound-dai-cells = <0>;
+
+		port {
+			arc_tx_ep: endpoint {
+				remote-endpoint = <&adsp_arc_ep>;
+			};
+		};
+	};
+
+	sound-earc {
+		compatible = "audio-graph-card2";
+		label = "eARC";
+		links = <&adsp_arc_port>;
 	};
 
 	/* Speakers: one stereo stream into both amplifiers. */

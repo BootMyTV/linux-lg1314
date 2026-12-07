@@ -95,6 +95,19 @@ u32 adsp_shbuf_free_space(struct adsp_shbuf *sb)
 }
 EXPORT_SYMBOL_GPL(adsp_shbuf_free_space);
 
+/* AUs written and not yet read */
+u32 adsp_shbuf_queued_aus(struct adsp_shbuf *sb)
+{
+	unsigned long flags;
+	u32 n;
+
+	spin_lock_irqsave(&sb->lock, flags);
+	n = (sb->st.write_idx + sb->max_au - sb->st.read_idx) % sb->max_au;
+	spin_unlock_irqrestore(&sb->lock, flags);
+	return n;
+}
+EXPORT_SYMBOL_GPL(adsp_shbuf_queued_aus);
+
 static void shbuf_notify(struct adsp_shbuf *sb, u32 evt)
 {
 	struct adsp_bm_evt e = {

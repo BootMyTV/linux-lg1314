@@ -106,6 +106,17 @@
 #define BMC_SWRST_AUDIO		(GENMASK(18, 0) | BIT(23))
 #define BMC_SWRST_AUDIO_VAL	(BIT(6) | BIT(7) | BIT(17))	/* fs24, fs23, adto4 held */
 #define CTOP_APLL_R11		0x42c			/* in the BMC page */
+/*
+ * ARC line rate (stock M19A0_MIXED_IP_ADEC_SetArcFreq + _SetARCSamplingFreq_DTO):
+ * mux 3 bits [2:0] 4 up to 48 kHz, 0 above (x2); DTO 1 = rate code x 0x2fb8 +
+ * multiplier x 0x1021c6b8 - 0xd3c08 (multiplier 2 above 96 kHz; code 0x47 nominal).
+ * 48 kHz keeps the value the clock init has always used (code 0x46).
+ */
+#define BMC_ARC_FREQ_MASK	GENMASK(2, 0)
+#define BMC_ARC_FREQ_48K	4
+#define BMC_ARC_FREQ_X2		0
+#define ARC_DTO_48K		0x10219700
+#define ARC_DTO_192K		0x20438d70
 #define CTOP_APLL_UP		(BIT(24) | BIT(25) | BIT(26))	/* pdb, rstb, dco_rstb */
 
 
@@ -264,7 +275,7 @@ static int adsp_boot_dsp(struct lg1314_adsp *adsp, int n, const struct firmware 
 static void adsp_init_clocks(struct lg1314_adsp *adsp)
 {
 	static const u32 mux[4] = { 0x64141004, 0x14140101, 0x04040110, 0x00000074 };
-	static const u32 dto[3] = { 0x1021c6b8, 0x10219700, 0x1021c6b8 };	/* 48 kHz */
+	static const u32 dto[3] = { 0x1021c6b8, ARC_DTO_48K, 0x1021c6b8 };	/* 48 kHz */
 	void __iomem *bmc = adsp->bmc;
 	u32 v;
 	int i;
@@ -286,6 +297,32 @@ static void adsp_init_clocks(struct lg1314_adsp *adsp)
 
 	v = readl(bmc + BMC_SWRST);
 	writel((v & ~BMC_SWRST_AUDIO) | BMC_SWRST_AUDIO_VAL, bmc + BMC_SWRST);
+}
+
+int adsp_arc_set_rate(struct lg1314_adsp *adsp, unsigned int rate)
+{
+	void __iomem *bmc = adsp->bmc;
+	u32 dto, sel, v;
+
+	switch (rate) {
+	case 48000:
+		dto = ARC_DTO_48K;
+		sel = BMC_ARC_FREQ_48K;
+		break;
+	case 192000:
+		dto = ARC_DTO_192K;
+		sel = BMC_ARC_FREQ_X2;
+		break;
+	default:
+		return -EINVAL;
+	}
+	v = readl(bmc + BMC_ACLK_MUX(3));
+	writel((v & ~BMC_ARC_FREQ_MASK) | sel, bmc + BMC_ACLK_MUX(3));
+	writel(dto, bmc + BMC_ADTO_ADD(1));
+	v = readl(bmc + BMC_ADTO_ERR(1)) & ~(BMC_ADTO_ERR_MASK | BMC_ADTO_SYNC);
+	writel(v, bmc + BMC_ADTO_ERR(1));
+	writel(v | BMC_ADTO_SYNC, bmc + BMC_ADTO_ERR(1));
+	return 0;
 }
 
 static int adsp_boot(struct lg1314_adsp *adsp)
@@ -840,6 +877,7 @@ static int lg1314_adsp_probe(struct platform_device *pdev)
 	adsp = devm_kzalloc(dev, sizeof(*adsp), GFP_KERNEL);
 	if (!adsp)
 		return -ENOMEM;
+	adsp->earc_src = -1;
 	adsp->dev = dev;
 	mutex_init(&adsp->tx_lock);
 	mutex_init(&adsp->impl_lock);

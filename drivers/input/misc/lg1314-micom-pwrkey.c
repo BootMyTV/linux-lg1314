@@ -3,15 +3,14 @@
  * Power key of the IR remote, as seen by the LG1314 standby MICOM (MFD child
  * of lg1314-micom).
  *
- * The MICOM owns the IR receiver and queues decoded key events; the host polls
- * them with query 0xc0, which returns {type, code, ~code} and dequeues it
- * ({0xff, 0xff, 0xff} = nothing pending). Types: 0x02 remote press, 0x03
- * remote repeat, 0x0a remote release, 0x11 a release that carries its press;
- * codes are the command byte of LG's NEC IR frames.
+ * The MICOM owns the IR receiver and queues decoded key events, which the MFD
+ * core polls (query 0xc0) and passes on as {type, code, ~code}. Types: 0x02
+ * remote press, 0x03 remote repeat, 0x0a remote release, 0x11 a release that
+ * carries its press; codes are the command byte of LG's NEC IR frames.
  *
  * Only the power key (code 0x08) is reported, as KEY_POWER: the remote also
  * sends keys over Bluetooth LE when paired, which reach the system through
- * their own driver. Every other event is drained and dropped. A lone release
+ * their own driver. Every other event is ignored. A lone release
  * doesn't count: the press that woke the TV from suspend leaves one queued.
  *
  * On a power key press the MICOM also arms a timer (~8 s) after which it cuts
@@ -25,27 +24,17 @@
 #include <linux/module.h>
 #include <linux/platform_device.h>
 
-#define MICOM_QUERY_KEY		0xc0
-#define MICOM_KEY_EVENT_LEN	3
-
-#define MICOM_KEY_REMOTE_PRESS	0x02
-#define MICOM_KEY_REMOTE_REPEAT	0x03
-#define MICOM_KEY_REMOTE_RELEASE 0x0a
-#define MICOM_KEY_REMOTE_TAP	0x11
-#define MICOM_KEY_NONE		0xff
-
 #define LG_IR_CODE_POWER	0x08
-
-#define POLL_INTERVAL_MS	40	/* as the vendor stack polls */
-#define MAX_EVENTS_PER_POLL	8	/* drain bursts without hogging the bus */
 
 struct micom_pwrkey {
 	struct lg1314_micom *micom;
+	struct input_dev *input;
+	struct notifier_block nb;
 };
 
-static void micom_pwrkey_report(struct input_dev *input)
+static void micom_pwrkey_report(struct micom_pwrkey *pk)
 {
-	struct micom_pwrkey *pk = input_get_drvdata(input);
+	struct input_dev *input = pk->input;
 	static const u8 cancel = LG1314_MICOM_CMD_CANCEL_POWEROFF;
 
 	if (lg1314_micom_cmd(pk->micom, &cancel, 1))
@@ -58,23 +47,25 @@ static void micom_pwrkey_report(struct input_dev *input)
 	input_sync(input);
 }
 
-static void micom_pwrkey_poll(struct input_dev *input)
+static int micom_pwrkey_event(struct notifier_block *nb, unsigned long type,
+			      void *data)
 {
-	struct micom_pwrkey *pk = input_get_drvdata(input);
-	u8 ev[MICOM_KEY_EVENT_LEN];
-	int i;
+	struct micom_pwrkey *pk = container_of(nb, struct micom_pwrkey, nb);
+	const u8 *ev = data;
 
-	for (i = 0; i < MAX_EVENTS_PER_POLL; i++) {
-		if (lg1314_micom_query(pk->micom, MICOM_QUERY_KEY, ev, sizeof(ev)))
-			return;
-		if (ev[0] == MICOM_KEY_NONE)
-			return;
-		if ((ev[1] ^ ev[2]) != 0xff || ev[1] != LG_IR_CODE_POWER)
-			continue;
+	if (type != LG1314_MICOM_EV_REMOTE_PRESS && type != LG1314_MICOM_EV_REMOTE_TAP)
+		return NOTIFY_DONE;
+	if ((ev[1] ^ ev[2]) != 0xff || ev[1] != LG_IR_CODE_POWER)
+		return NOTIFY_DONE;
+	micom_pwrkey_report(pk);
+	return NOTIFY_OK;
+}
 
-		if (ev[0] == MICOM_KEY_REMOTE_PRESS || ev[0] == MICOM_KEY_REMOTE_TAP)
-			micom_pwrkey_report(input);
-	}
+static void micom_pwrkey_unregister(void *data)
+{
+	struct micom_pwrkey *pk = data;
+
+	lg1314_micom_unregister_event_notifier(pk->micom, &pk->nb);
 }
 
 static int lg1314_micom_pwrkey_probe(struct platform_device *pdev)
@@ -97,14 +88,17 @@ static int lg1314_micom_pwrkey_probe(struct platform_device *pdev)
 	input->phys = "lg1314-micom/input0";
 	input->id.bustype = BUS_I2C;
 	input_set_capability(input, EV_KEY, KEY_POWER);
-	input_set_drvdata(input, pk);
+	pk->input = input;
 
-	ret = input_setup_polling(input, micom_pwrkey_poll);
+	ret = input_register_device(input);
 	if (ret)
 		return ret;
-	input_set_poll_interval(input, POLL_INTERVAL_MS);
 
-	return input_register_device(input);
+	pk->nb.notifier_call = micom_pwrkey_event;
+	ret = lg1314_micom_register_event_notifier(pk->micom, &pk->nb);
+	if (ret)
+		return ret;
+	return devm_add_action_or_reset(dev, micom_pwrkey_unregister, pk);
 }
 
 static struct platform_driver lg1314_micom_pwrkey_driver = {

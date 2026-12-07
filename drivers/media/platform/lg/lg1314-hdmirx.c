@@ -50,6 +50,10 @@
 /* top block (per port, LG) */
 #define TOP_ARC			0x00c
 #define  TOP_ARC_MODE		BIT(0)
+#define TOP_PHY_ARC		0x0b4	/* HDMI20_RX_AD_MAIN_PHY_ARC: 0x20 + ARC on */
+#define  TOP_PHY_ARC_DEFAULT	0x20
+/* the receiver port whose PHY drives the ARC line (gHDMI20_supported_ARC_port) */
+#define HDMIRX_ARC_PORT		0
 #define TOP_HPD_DDC_SET		0x008
 #define  TOP_HPD		BIT(4)
 #define  TOP_HPD_SEL		BIT(2)
@@ -282,6 +286,7 @@ struct hdmirx_port {
 	bool cable;			/* source 5V seen */
 	bool hpd;
 	bool phy_up;			/* Rx_Initiate_Phy done for this connection */
+	bool arc;			/* ARC transmit (isAudioARCMode) */
 	bool ud;			/* PHY in 6G mode (TMDS bit clock ratio 1/40, scrambled) */
 	bool scdc_ud;			/* SCDC TMDS ratio as last read */
 	bool locked;
@@ -332,6 +337,7 @@ struct lg1314_hdmirx {
 	unsigned int split[LG1314_HDMIRX_CONNECTORS];
 	unsigned int split_conn;
 	struct blocking_notifier_head notifier;
+	struct notifier_block earc_nb;	/* the switch's eARC events -> notifier */
 };
 
 static u32 top_rd(struct hdmirx_port *p, u32 off)
@@ -347,6 +353,13 @@ static void top_wr(struct hdmirx_port *p, u32 off, u32 val)
 static void top_rmw(struct hdmirx_port *p, u32 off, u32 clr, u32 set)
 {
 	top_wr(p, off, (top_rd(p, off) & ~clr) | set);
+}
+
+/* HDMI20_HAL_Rx_Set_HDMIARC's register writes; the PHY init keeps the mode too */
+static void hdmirx_arc_apply(struct hdmirx_port *p)
+{
+	top_rmw(p, TOP_ARC, TOP_ARC_MODE, p->arc ? TOP_ARC_MODE : 0);
+	top_wr(p, TOP_PHY_ARC, TOP_PHY_ARC_DEFAULT + p->arc);
 }
 
 static u32 ctrl_rd(struct hdmirx_port *p, u32 off)
@@ -457,7 +470,8 @@ static int hdmirx_phy_init(struct hdmirx_port *p, bool retry)
 	p->locked = false;
 	p->nolock = 0;
 	ret = hdmirx_phy_ops(p, 0, ARRAY_SIZE(hdmirx_phy_seq), p->ud);
-	top_rmw(p, TOP_ARC, TOP_ARC_MODE, 0);
+	/* HDMI20_PHY_M19A0_Rx_Initiate_Phy: the ARC mode as set (isAudioARCMode) */
+	top_rmw(p, TOP_ARC, TOP_ARC_MODE, p->arc ? TOP_ARC_MODE : 0);
 	if (ret)
 		dev_err(p->rx->dev, "port %u: PHY init failed: %d\n", p->id, ret);
 	else
@@ -1540,6 +1554,45 @@ void lg1314_hdmirx_select(struct lg1314_hdmirx *rx, unsigned int connector)
 }
 EXPORT_SYMBOL_GPL(lg1314_hdmirx_select);
 
+void lg1314_hdmirx_set_arc(struct lg1314_hdmirx *rx, bool on)
+{
+	struct hdmirx_port *p = &rx->port[HDMIRX_ARC_PORT];
+
+	mutex_lock(&p->lock);
+	if (p->arc != on) {
+		p->arc = on;
+		hdmirx_arc_apply(p);
+		dev_info(rx->dev, "port %u: ARC %s\n", p->id, on ? "on" : "off");
+	}
+	mutex_unlock(&p->lock);
+	if (rx->sw)
+		lg_hawk2_set_arc_audio(rx->sw, on);
+}
+EXPORT_SYMBOL_GPL(lg1314_hdmirx_set_arc);
+
+/* the inputs' own audio over eARC (the switch forwards it), from @port; off: the SoC's */
+void lg1314_hdmirx_set_earc_source(struct lg1314_hdmirx *rx, bool inputs, int port)
+{
+	if (rx->sw)
+		lg_hawk2_set_earc_source(rx->sw, inputs, port);
+}
+EXPORT_SYMBOL_GPL(lg1314_hdmirx_set_earc_source);
+
+int lg1314_hdmirx_earc_caps(struct lg1314_hdmirx *rx, u8 *caps, unsigned int len,
+			    u8 *latency)
+{
+	return rx->sw ? lg_hawk2_earc_caps(rx->sw, caps, len, latency) : -ENODEV;
+}
+EXPORT_SYMBOL_GPL(lg1314_hdmirx_earc_caps);
+
+static int hdmirx_earc_notify(struct notifier_block *nb, unsigned long state, void *data)
+{
+	struct lg1314_hdmirx *rx = container_of(nb, struct lg1314_hdmirx, earc_nb);
+
+	blocking_notifier_call_chain(&rx->notifier, LG1314_HDMIRX_NOTIFY_EARC, NULL);
+	return NOTIFY_OK;
+}
+
 /*
  * The audio of the selected connector: its receiver port when that has audio and
  * outputs it (unmuted), else -ENODATA.
@@ -1564,6 +1617,20 @@ int lg1314_hdmirx_selected_audio(struct lg1314_hdmirx *rx, struct lg1314_hdmirx_
 	return live ? port : -ENODATA;
 }
 EXPORT_SYMBOL_GPL(lg1314_hdmirx_selected_audio);
+
+/* The receiver port of the selected input, its audio or not; -ENODATA: none */
+int lg1314_hdmirx_selected_port(struct lg1314_hdmirx *rx)
+{
+	unsigned int k = READ_ONCE(rx->selected);
+	int port = lg1314_hdmirx_connector_port(rx, k);
+
+	if (port < 0)
+		return -ENODATA;
+	if (READ_ONCE(rx->split[k - 1]) > 1)
+		port = rx->connector_port[0];
+	return port;
+}
+EXPORT_SYMBOL_GPL(lg1314_hdmirx_selected_port);
 
 static void hdmirx_port_signal(struct hdmirx_port *p, struct lg1314_hdmirx_signal *sig,
 			       bool *cable)
@@ -1748,6 +1815,7 @@ static void hdmirx_hw_init(struct lg1314_hdmirx *rx)
 		mutex_lock(&p->lock);
 		hdmirx_top_init(p);
 		hdmirx_ctrl_init(p);
+		hdmirx_arc_apply(p);
 		hdmirx_set_hpd(p, false);
 		if (p->edid_blocks)
 			hdmirx_write_edid(p);
@@ -1900,6 +1968,10 @@ static int hdmirx_probe(struct platform_device *pdev)
 		goto err_v4l2;
 	INIT_DELAYED_WORK(&rx->poll, hdmirx_poll);
 	schedule_delayed_work(&rx->poll, msecs_to_jiffies(HDMIRX_HPD_LOW_MS));
+	if (rx->sw) {
+		rx->earc_nb.notifier_call = hdmirx_earc_notify;
+		lg_hawk2_register_earc_notifier(rx->sw, &rx->earc_nb);
+	}
 	return 0;
 
 err_v4l2:
@@ -1922,8 +1994,10 @@ static void hdmirx_remove(struct platform_device *pdev)
 		hdmirx_phy_power(&rx->port[i], false);
 	}
 	v4l2_device_unregister(&rx->v4l2);
-	if (rx->sw)
+	if (rx->sw) {
+		lg_hawk2_unregister_earc_notifier(rx->sw, &rx->earc_nb);
 		lg_hawk2_put(rx->sw);
+	}
 	i2c_put_adapter(rx->phy_i2c);
 }
 
